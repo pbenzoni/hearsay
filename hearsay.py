@@ -1,0 +1,678 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["numpy", "gguf"]
+# ///
+"""
+Hearsay: a local LLM that can only speak in words it has already heard.
+
+Each reply happens in two steps:
+
+  1. THOUGHT  The model answers normally, in private.
+  2. SPEECH   Each word of the thought is swapped for the nearest word it has
+              heard, by distance in the model's own embedding space. Stop words
+              it has never heard are left out. Punctuation stays, so the pauses
+              of the thought survive.
+
+It learns the words of a message after it has replied to it. The one exception
+is the very first message, because until then it has nothing to say.
+
+It wakes to two messages from a first visitor (OPENING), which say what it is and
+give it something to speak with. --silence skips them.
+
+Heard words also drift: each one moves a little towards the words it is heard
+beside, so its sense of the language bends to whoever has been talking to it.
+
+Needs Python 3.9+, numpy, gguf, and llama.cpp (`llama-server` on your PATH).
+
+  python3 hearsay.py                  open http://localhost:8000
+  python3 hearsay.py --terminal       talk to it in the terminal
+  python3 hearsay.py --forget 20      lose any word not heard in the last 20 messages
+  python3 hearsay.py --drift 0        keep every word where the model first had it
+  python3 hearsay.py --silence        start with no words at all
+  python3 hearsay.py --model X        any Hugging Face GGUF repo, or a path to a .gguf file
+
+Every start is a new session with its own memory, kept in heard/<date and time>.json.
+To pick an old one up again: --memory heard/<that file>.json
+
+heard.json counts every word from every session. It is only there to be looked at:
+a session can still only say what it has heard itself.
+"""
+import argparse, atexit, json, os, re, shutil, signal, subprocess, sys, threading, time
+import unicodedata, urllib.error, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import numpy as np
+    from gguf import GGUFReader
+    from gguf.quants import dequantize
+except ImportError:
+    sys.exit("Missing Python packages. Run: pip install numpy gguf")
+
+MODEL = "ggml-org/gemma-3-4b-it-GGUF:Q4_K_M"
+
+THOUGHT_PROMPT = (
+    "You are talking with someone face to face. Answer what they just said, sincerely "
+    "and simply, in one or two short sentences. Plain words only: no lists, no emoji, "
+    "no quotation marks."
+)
+# The first two things it ever hears.
+OPENING = [
+    "Hello there! Is it true that you're an art project? I heard you start out knowing no words at all, "
+    "and you can only use the ones people say to you. I think the idea is to show that when a computer "
+    "writes something good, it learned how from lots of people talking about their work, family, food, "
+    "love and bad days.",
+    "Here is how I think it works. When I say something, you come up with a normal answer but keep it to "
+    "yourself. Then you swap each word for the closest one you have heard. So if you want to say ocean "
+    "and you only know sea, you say sea. The more we talk, the more you can say. What should we talk "
+    "about first?",
+]
+MAX_THOUGHT_WORDS = 28   # longest thought, in words
+HISTORY = 6              # past exchanges the model remembers when thinking
+WINDOW = 4               # words within this distance count as "heard beside"
+DRIFT = 0.3              # furthest a word can move towards its company (0 to 1)
+HUBNESS = 0.5            # how much to hold a word's popularity against it. At 0 "the" wins
+                         # everything; at 1 loners like "hello" and "Sundays" do instead.
+
+# Left out of speech until heard. Pronouns for people are deliberately not here:
+# "I'm good, you?" should come out as "I love, I?" rather than "love?".
+# "not" is here, so it cannot deny anything until someone teaches it how.
+STOP = set("""
+a an the and or but if so as than that this these those of to in on at by for with from into
+about up down out over under is am are was were be been being do does did has have had having
+will would can could should may might must shall it its it's it'll that's there there's here's
+what's just very too also not no don't doesn't didn't isn't aren't wasn't weren't won't wouldn't
+can't cannot couldn't shouldn't haven't hasn't hadn't
+""".split())
+
+
+# ---------------------------------------------------------------- words
+
+def split(text):
+    """Text -> [(word, what follows it)]. A word is letters/digits, with inner ' or -."""
+    text = unicodedata.normalize("NFC", text).replace("\u2019", "'").replace("\u2018", "'")
+    out, word, gap = [], "", ""
+    for i, ch in enumerate(text):
+        nxt = text[i + 1] if i + 1 < len(text) else ""
+        is_word = unicodedata.category(ch)[0] in "LMN"
+        joins = ch in "'-" and word and not gap and nxt and unicodedata.category(nxt)[0] in "LMN"
+        if is_word or joins:
+            if gap and word:
+                out.append((word, gap))
+                word = ""
+            gap = ""
+            word += ch
+        elif word:
+            gap += ch
+    if word:
+        out.append((word, gap))
+    return out
+
+
+def pause(gap):
+    """Reduce whatever sits between two words to a plain pause."""
+    marks = "".join(c for c in gap.replace("\u2026", "...") if c in ",.!?;:\u2014\u2013")
+    if "..." in marks: return "... "
+    if "?" in marks:   return "?! " if "!" in marks else "? "
+    for m in "!.;:,":
+        if m in marks: return m + " "
+    return " \u2014 " if marks or " - " in gap else " "
+
+
+def ends_sentence(p):
+    return p[0] in ".!?"
+
+
+def surface(word, start):
+    """How a word is written on its own: lower case unless it is a name or "I"."""
+    low = word.lower()
+    if low.split("'")[0] == "i": return "I" + low[1:]
+    return low if start or word.isupper() else word
+
+
+def write(path, data):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    for tries in range(20):
+        try: return os.replace(tmp, path)
+        except PermissionError:       # Windows: another program is briefly holding the file
+            if tries == 19: raise
+            time.sleep(0.05)
+
+
+class Memory:
+    """Every word it has been given, when it last heard it, and the company it keeps."""
+
+    def __init__(self, path, forget):
+        self.path, self.forget = path, forget
+        self.clear(save=False)
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                self.__dict__.update(json.load(f))
+
+    def clear(self, save=True):
+        self.turn, self.words, self.talk, self.opening = 0, {}, [], []
+        if save: self.save()
+
+    def save(self):
+        write(self.path, {"turn": self.turn, "words": self.words, "talk": self.talk, "opening": self.opening})
+
+    def hear(self, text):
+        """Learn the words of a message. Returns the keys that were heard, lost or bereaved."""
+        self.turn += 1
+        start, keys = True, []
+        for word, gap in split(text):
+            key, form = word.lower(), surface(word, start)
+            old = self.words.get(key)
+            if old and (start or old["form"] == key): form = old["form"]
+            self.words[key] = {"form": form, "n": (old["n"] if old else 0) + 1, "last": self.turn,
+                               "beside": old["beside"] if old else {}}
+            keys.append(key)
+            start = ends_sentence(pause(gap))
+        for i, key in enumerate(keys):
+            beside = self.words[key]["beside"]
+            for other in keys[max(0, i - WINDOW):i] + keys[i + 1:i + 1 + WINDOW]:
+                if other != key and other not in STOP: beside[other] = beside.get(other, 0) + 1
+        lost = set()
+        if self.forget:
+            lost = {k for k, w in self.words.items() if self.turn - w["last"] >= self.forget}
+            for k in lost: del self.words[k]
+            for key, w in self.words.items():
+                gone = lost & w["beside"].keys()
+                for k in gone: del w["beside"][k]
+                if gone: keys.append(key)     # it has lost company, so it moves too
+        return set(keys) | lost
+
+
+# ---------------------------------------------------------------- the model
+
+class Model:
+    def __init__(self, url):
+        self.url = url
+
+    def post(self, path, body):
+        req = urllib.request.Request(self.url + path, json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=300) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"llama-server: {e.read().decode(errors='replace')[:300]}") from None
+
+    def generate(self, messages, **options):
+        prompt = self.post("/apply-template", {
+            "messages": messages, "chat_template_kwargs": {"enable_thinking": False}})["prompt"]
+        return self.post("/completion", {"prompt": prompt, "cache_prompt": True, **options})["content"]
+
+    def path(self):
+        with urllib.request.urlopen(self.url + "/props", timeout=30) as r:
+            return json.load(r)["model_path"]
+
+    def ready(self):
+        try:
+            with urllib.request.urlopen(self.url + "/health", timeout=2) as r:
+                return r.status == 200
+        except OSError:
+            return False
+
+
+def start_model(model, port):
+    m = Model(f"http://127.0.0.1:{port}")
+    if m.ready(): return m
+    exe = shutil.which("llama-server")
+    if not exe:
+        sys.exit("llama-server not found. Install llama.cpp first (Mac/Linux: brew install llama.cpp, "
+                 "Windows: winget install llama.cpp).")
+    source = ["-m", model] if model.endswith(".gguf") else ["-hf", model]
+    log = open("llama-server.log", "w")
+    proc = subprocess.Popen([exe, *source, "--port", str(port), "-c", "4096", "-np", "1"],
+                            stdout=log, stderr=log)
+    atexit.register(proc.terminate)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit())   # so the model stops with us
+    print("Waking the model. The first run downloads it, which can take a while.", flush=True)
+    while not m.ready():
+        if proc.poll() is not None: sys.exit("The model didn't start. See llama-server.log.")
+        time.sleep(0.5)
+    return m
+
+
+# ---------------------------------------------------------------- where words live
+
+def unit(v):
+    return v / (np.linalg.norm(v, axis=-1, keepdims=True) + 1e-9)
+
+
+class Space:
+    """The model's own embedding table, and where each heard word currently sits in it."""
+
+    def __init__(self, model, memory, drift):
+        self.model, self.memory, self.drift = model, memory, drift
+        reader = GGUFReader(model.path())
+        self.table = next(t for t in reader.tensors if t.name == "token_embd.weight")
+        self.cache = {}
+        # About 3,000 common words, used only to measure hubness. A leading "\u0120" or
+        # "\u2581" is how tokenizers mark a word that follows a space.
+        tokens, ids = reader.fields["tokenizer.ggml.tokens"], []
+        for i, part in enumerate(tokens.data):
+            t = bytes(tokens.parts[part]).decode("utf-8", "ignore")
+            if t[:1] in ("\u0120", "\u2581") and len(t) > 2 and t[1:].isalpha() and t[1:].islower():
+                ids.append(i)
+                if len(ids) == 3000: break
+        self.common = unit(self.rows(ids))
+        self.keys, self.at, self.hub = [], None, None
+        self.settle()
+
+    def rows(self, ids):
+        # One slice at a time: the full table of a bigger model would not fit in memory.
+        return np.concatenate([dequantize(self.table.data[i:i + 1], self.table.tensor_type) for i in ids])
+
+    def original(self, form):
+        """Where the model itself puts a word. Words of several tokens are averaged."""
+        if form not in self.cache:
+            ids = self.model.post("/tokenize", {"content": " " + form, "add_special": False})["tokens"]
+            self.cache[form] = unit(self.rows(ids).mean(0))
+        return self.cache[form]
+
+    def position(self, key):
+        """The original place, pulled towards the words it has been heard beside."""
+        words = self.memory.words
+        w = words[key]
+        v = self.original(w["form"])
+        company = [(self.original(words[k]["form"]), n) for k, n in w["beside"].items() if k in words]
+        if not company or not self.drift or key in STOP: return v     # "at" shouldn't come to mean "sea"
+        pull = self.drift * w["n"] / (w["n"] + 4)     # grows with repetition, never past the cap
+        return unit((1 - pull) * v + pull * unit(sum(n * u for u, n in company)))
+
+    def settle(self, changed=None):
+        """Recompute where heard words sit. `changed` limits the work to words that moved."""
+        places = {k: (v, h) for k, v, h in zip(self.keys, self.at, self.hub)} if self.keys else {}
+        self.keys = list(self.memory.words)
+        forms = {w["form"] for w in self.memory.words.values()}
+        self.cache = {f: v for f, v in self.cache.items() if f in forms}     # forgotten words leave no vector
+        if not self.keys:
+            self.at = self.hub = None
+            return
+        moved = [k for k in self.keys if changed is None or k in changed or k not in places
+                 or changed & self.memory.words[k]["beside"].keys()]
+        for i in range(0, len(moved), 256):
+            batch = moved[i:i + 256]
+            at = np.stack([self.position(k) for k in batch])
+            # Hubness: how close a word is to everything. Without subtracting it,
+            # "the" and "at" are the nearest word to almost any thought.
+            hub = np.sort(at @ self.common.T, axis=1)[:, -50:].mean(1)
+            places.update({k: (v, h) for k, v, h in zip(batch, at, hub)})
+        self.at = np.stack([places[k][0] for k in self.keys])
+        self.hub = np.array([places[k][1] for k in self.keys])
+
+    def nearest(self, form):
+        return self.keys[int(np.argmax(self.at @ self.original(form) - HUBNESS * self.hub))]
+
+
+# ---------------------------------------------------------------- the piece
+
+class Hearsay:
+    def __init__(self, model, memory, drift=DRIFT, opening=(), tally=None):
+        self.model, self.memory, self.lock = model, memory, threading.Lock()
+        self.space = Space(model, memory, drift)
+        self.lines, self.tally, self.ever = opening, tally, {}
+        if tally and os.path.exists(tally):
+            with open(tally, encoding="utf-8") as f: self.ever = json.load(f)
+        self.open()
+
+    def open(self):
+        """Hear the opening messages, and answer them, if it has never heard anything."""
+        if self.memory.turn: return
+        said = []
+        for line in self.lines:
+            r = self.reply(line, visitor=False)
+            said.append([line, r["spoken"], r["thought"]])
+        self.memory.opening = said
+        self.memory.save()
+
+    def think(self, text):
+        messages = [{"role": "system", "content": THOUGHT_PROMPT}]
+        for said, thought in self.memory.talk[-HISTORY:]:
+            messages += [{"role": "user", "content": said}, {"role": "assistant", "content": thought}]
+        messages.append({"role": "user", "content": text})
+        thought = self.model.generate(messages, n_predict=80, temperature=0.8, top_p=0.95)
+        shape = split(thought)[:MAX_THOUGHT_WORDS]
+        # If it was cut off, end at the last full stop inside the limit.
+        if shape and not ends_sentence(pause(shape[-1][1])):
+            stops = [i for i, (_, g) in enumerate(shape) if ends_sentence(pause(g))]
+            if stops: shape = shape[:stops[-1] + 1]
+        return "".join(w + pause(g) for w, g in shape).strip()
+
+    def speak(self, thought):
+        """Say the thought using only heard words."""
+        heard = self.memory.words
+
+        def say(leave_out):
+            out, start = [], True
+            for word, gap in split(thought):
+                key, p = word.lower(), pause(gap)
+                if key in heard:
+                    out.append([heard[key]["form"], p])
+                elif key not in leave_out:
+                    out.append([heard[self.space.nearest(surface(word, start))]["form"], p])
+                elif out and p != " " and not ends_sentence(out[-1][1]):
+                    out[-1][1] = p          # hand the pause to the word before, unless it already ends a sentence
+                start = ends_sentence(p)
+            return "".join(w + p for w, p in out).strip()
+
+        return say(STOP) or say(set()) or "..."
+
+    def learn(self, text):
+        self.space.settle(self.memory.hear(text))
+
+    def count(self, text):
+        """Add a visitor's words to the tally of every session."""
+        for word, _ in split(text):
+            form = self.memory.words[word.lower()]["form"]
+            self.ever[form] = self.ever.get(form, 0) + 1
+        write(self.tally, self.ever)
+
+    def reply(self, text, visitor=True):
+        with self.lock:
+            text = text.strip()[:2000]
+            first = not self.memory.words
+            if first: self.learn(text)
+            if self.memory.words:
+                thought = self.think(text)
+                spoken = self.speak(thought)
+                self.memory.talk = (self.memory.talk + [[text, thought]])[-HISTORY:]
+            else:
+                thought, spoken = "", "..."     # it has never been given a word
+            if not first: self.learn(text)
+            self.memory.save()
+            if visitor and self.tally: self.count(text)
+            return {"spoken": spoken, "thought": thought, **self.state()}
+
+    def state(self):
+        return {"words": [[w["form"], w["n"]] for w in self.memory.words.values()],
+                "ever": list(self.ever.items()), "opening": self.memory.opening}
+
+    def reset(self):
+        with self.lock:
+            self.memory.clear()
+            self.space.settle()
+        self.open()
+        return self.state()
+
+
+PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hearsay</title>
+<style>
+  :root {
+    --mouth: #7a1c2e; --deep: #5c1121; --lip: #f6c3bd; --tooth: #fffaf3;
+    --text: clamp(1.15rem, 1rem + .4vw, 1.35rem);
+    font-family: "Gill Sans", "Gill Sans MT", Optima, Candara, "Trebuchet MS", sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; scrollbar-width: thin; scrollbar-color: var(--lip) transparent; }
+  body { height: 100vh; height: 100dvh; display: grid; background: var(--mouth); color: var(--lip);
+         grid-template: "nav nav" auto "chat words" minmax(0, 1fr) "form words" auto / minmax(0, 1fr) 19rem; }
+  nav { grid-area: nav; background: var(--deep); padding: .8rem 1.5rem; font-size: 1.1rem;
+        display: flex; flex-wrap: wrap; gap: .3rem 1.6rem; align-items: baseline; }
+  h1 { font-size: 1.5rem; font-weight: 600; color: var(--tooth); }
+  #count { margin-right: auto; }
+  #chat { grid-area: chat; overflow-y: auto; padding: 1.5rem; }
+  #log { max-width: 52rem; min-height: 100%; margin: 0 auto; font-size: var(--text); line-height: 1.35;
+         display: flex; flex-direction: column; justify-content: flex-end; gap: .7em; overflow-wrap: anywhere; }
+  .you, .it { max-width: 82%; }
+  .you { align-self: flex-end; }
+  .it { align-self: flex-start; }
+  .bubble { padding: .5em .85em; border-radius: 1.1em; white-space: pre-wrap; min-height: 2.35em; }
+  .you .bubble { background: var(--lip); color: var(--deep); border-bottom-right-radius: .25em; }
+  .it .bubble { background: var(--deep); color: var(--tooth); border-bottom-left-radius: .25em; }
+  .waiting .bubble::after { content: "\2026"; animation: breathe 1.2s infinite alternate; }
+  @keyframes breathe { from { opacity: .3; } }
+  .thought { display: none; padding: .35em .95em 0; font-size: .75em; }
+  .meant .thought { display: block; }
+  form { grid-area: form; padding: 0 1.5rem 1.3rem; }
+  .row { max-width: 52rem; margin: 0 auto; display: flex; gap: .7rem; }
+  input { flex: 1; min-width: 0; padding: .5em .9em; font: inherit; font-size: var(--text); color: var(--tooth);
+          background: var(--deep); border: 2px solid var(--lip); border-radius: 1.1em; }
+  input::placeholder { color: var(--lip); opacity: .8; }
+  input:focus { outline: none; border-color: var(--tooth); }
+  #words { grid-area: words; background: var(--deep); border-left: 1px solid var(--mouth); overflow-y: auto;
+           padding: 1.2rem 1.3rem; line-height: 1.35; font-size: 1.05rem; overflow-wrap: anywhere; }
+  #words span { margin-right: .55em; display: inline-block; max-width: 100%; }
+  #words .new { color: var(--tooth); text-decoration: underline; text-underline-offset: .2em; }
+  button { font: inherit; color: var(--lip); background: none; border: 0; padding: .3em 0;
+           text-decoration: underline; text-underline-offset: .2em; cursor: pointer; }
+  button:hover { color: var(--tooth); }
+  .row button { font-size: var(--text); padding: 0 1em; border-radius: 1.1em; background: var(--lip);
+                color: var(--deep); text-decoration: none; }
+  .row button:hover { background: var(--tooth); color: var(--deep); }
+  button:focus-visible { outline: 2px solid var(--tooth); outline-offset: 3px; }
+  @media (max-width: 760px) {
+    body { grid-template: "nav" auto "words" auto "chat" minmax(0, 1fr) "form" auto / minmax(0, 1fr); }
+    nav { padding: .7rem 1rem; }
+    #words { max-height: 15vh; padding: .2rem 1rem .7rem; border: 0; }
+    #words:empty { display: none; }
+    #chat { padding: 1rem; }
+    form { padding: 0 1rem 1rem; }
+    .you, .it { max-width: 90%; }
+  }
+  @media (prefers-reduced-motion: reduce) { .waiting .bubble::after { animation: none; } }
+</style>
+</head>
+<body>
+<nav>
+  <h1>Hearsay</h1>
+  <p id="count"></p>
+  <button id="meant" type="button" aria-pressed="false">Show what it meant</button>
+  <button id="all" type="button" aria-pressed="false">Show every session</button>
+  <button id="reset" type="button">Forget this session</button>
+</nav>
+<main id="chat"><div id="log" role="log"></div></main>
+<form><div class="row">
+  <input id="say" aria-label="Say something" placeholder="Say something" autocomplete="off" autofocus>
+  <button>Say</button>
+</div></form>
+<aside id="words" aria-label="Words it has heard"></aside>
+<script>
+const $ = id => document.getElementById(id);
+const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+let known = new Set(), busy = false, now = {words: [], ever: []}, everyone = false;
+
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const post = (path, body) => fetch(path, {method: "POST", headers: {"Content-Type": "application/json"},
+                                          body: JSON.stringify(body)}).then(r => r.json());
+const toEnd = () => { $("chat").scrollTop = $("chat").scrollHeight; };
+
+function drawWords(state, mark) {
+  now = state;
+  const words = everyone ? state.ever : state.words, n = `${words.length} word${words.length === 1 ? "" : "s"}`;
+  $("count").textContent = everyone ? `Visitors have said ${n} to it.`
+    : words.length === 0 ? "It has never heard a word." : `It knows ${n}.`;
+  $("words").replaceChildren(...words.map(([w, n]) => {
+    const s = document.createElement("span");
+    s.textContent = w;
+    s.style.fontSize = Math.min(2.6, 1 + Math.log2(n) * 0.28) + "em";   // said more, looms larger
+    if (mark && !known.has(w)) s.className = "new";
+    return s;
+  }));
+  known = new Set(words.map(([w]) => w));
+}
+
+function part(kind, text) {
+  const d = document.createElement("div");
+  d.className = kind;
+  d.textContent = text;
+  return d;
+}
+
+function message(who, text) {
+  const m = part(who, "");
+  m.append(part("bubble", text));
+  $("log").append(m);
+  toEnd();
+  return m;
+}
+
+function drawOpening(lines) {
+  const later = [...$("log").children];     // anything said before the opening arrived
+  for (const [said, spoken, thought] of lines) {
+    message("you", said);
+    message("it", spoken).append(part("thought", thought));
+  }
+  $("log").append(...later);
+  toEnd();
+}
+
+async function speak(box, text) {
+  if (still) { box.textContent = text; return toEnd(); }
+  for (const word of text.match(/\S+\s*/g) || []) {
+    box.textContent += word;
+    toEnd();
+    const end = word.trim().slice(-1);
+    await wait(".?!".includes(end) ? 750 : ",;:\u2014".includes(end) ? 430 : 170);
+  }
+}
+
+document.querySelector("form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const text = $("say").value.trim();
+  if (!text || busy) return;
+  busy = true;
+  $("say").value = "";
+  message("you", text);
+  const it = message("it waiting", "");
+  try {
+    const r = await post("/say", {text});
+    if (r.error) throw Error(r.error);
+    it.className = "it";
+    drawWords(r, true);
+    await speak(it.firstChild, r.spoken);
+    it.append(part("thought", r.thought));
+    toEnd();
+  } catch (err) {
+    it.className = "it";
+    it.firstChild.textContent = "The model stopped answering. Restart hearsay.py, then say it again.";
+    $("say").value = text;
+  }
+  busy = false;
+});
+
+$("meant").addEventListener("click", () => {
+  const show = document.body.classList.toggle("meant");
+  $("meant").setAttribute("aria-pressed", show);
+  $("meant").textContent = show ? "Hide what it meant" : "Show what it meant";
+  toEnd();
+  $("say").focus();
+});
+
+$("all").addEventListener("click", () => {
+  everyone = !everyone;
+  $("all").setAttribute("aria-pressed", everyone);
+  $("all").textContent = everyone ? "Show this session" : "Show every session";
+  drawWords(now);
+  $("say").focus();
+});
+
+$("reset").addEventListener("click", async () => {
+  if (busy || !confirm("Forget every word from this session?")) return;
+  busy = true;
+  $("log").replaceChildren();
+  $("words").replaceChildren();
+  $("count").textContent = "Forgetting.";
+  try {
+    const s = await post("/reset", {});
+    if (s.error) throw Error(s.error);
+    drawWords(s);
+    drawOpening(s.opening);
+  } catch (err) {
+    message("it", "The model stopped answering. Restart hearsay.py.");
+  }
+  busy = false;
+  $("say").focus();
+});
+
+fetch("/state").then(r => r.json()).then(s => { drawWords(s); drawOpening(s.opening); });
+</script>
+</body>
+</html>
+"""
+
+
+def serve(piece, port):
+    class Handler(BaseHTTPRequestHandler):
+        def send(self, body, kind="application/json", code=200):
+            if not isinstance(body, bytes): body = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/": self.send(PAGE.encode(), "text/html; charset=utf-8")
+            elif self.path == "/state": self.send(piece.state())
+            else: self.send({"error": "not found"}, code=404)
+
+        def do_POST(self):
+            if self.headers.get("Content-Type") != "application/json":
+                return self.send({"error": "send JSON"}, code=415)
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                if self.path == "/say": self.send(piece.reply(str(body["text"])))
+                elif self.path == "/reset": self.send(piece.reset())
+                else: self.send({"error": "not found"}, code=404)
+            except (KeyError, ValueError):
+                self.send({"error": "bad request"}, code=400)
+            except (RuntimeError, OSError) as e:
+                print("error:", e, file=sys.stderr)
+                self.send({"error": str(e)}, code=502)
+
+        def log_message(self, *_): pass
+
+    print(f"Listening at http://localhost:{port}  (Ctrl-C to stop)", flush=True)
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+
+
+def terminal(piece):
+    for said, spoken, _ in piece.memory.opening:
+        print(f"you  {said}\n\nit   {spoken}\n")
+    print("Say something. Ctrl-C to leave.\n")
+    while True:
+        text = input("you  ")
+        r = piece.reply(text)
+        print("it   ", end="")
+        for w in re.findall(r"\S+\s*", r["spoken"]):
+            print(w, end="", flush=True)
+            time.sleep(0.7 if w.rstrip()[-1] in ".?!" else 0.4 if w.rstrip()[-1] in ",;:\u2014" else 0.16)
+        print("\n")
+
+
+def main():
+    p = argparse.ArgumentParser(description="A local LLM that can only speak in words it has already heard.")
+    p.add_argument("--model", default=MODEL, help="Hugging Face GGUF repo or path to a .gguf file")
+    p.add_argument("--forget", type=int, default=0, metavar="N",
+                   help="lose a word once it hasn't been heard for N messages (default: never)")
+    p.add_argument("--drift", type=float, default=DRIFT, metavar="0-1",
+                   help=f"how far words move towards the words they're heard beside (default: {DRIFT})")
+    p.add_argument("--memory", metavar="FILE",
+                   help="carry on from this session file (default: a new one in heard/ each time)")
+    p.add_argument("--silence", action="store_true", help="skip the two opening messages and start with no words")
+    p.add_argument("--terminal", action="store_true", help="talk in the terminal instead of the browser")
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--llama-port", type=int, default=8081)
+    a = p.parse_args()
+    memory = a.memory or os.path.join("heard", time.strftime("%Y-%m-%d_%H-%M-%S") + ".json")
+    piece = Hearsay(start_model(a.model, a.llama_port), Memory(memory, a.forget), a.drift,
+                    () if a.silence else OPENING, "heard.json")
+    print(f"This session is kept in {memory}", flush=True)
+    try:
+        terminal(piece) if a.terminal else serve(piece, a.port)
+    except (KeyboardInterrupt, EOFError):
+        print()
+
+
+if __name__ == "__main__":
+    main()

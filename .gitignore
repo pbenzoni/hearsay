@@ -1,0 +1,7 @@
+# What people have said to it
+heard/
+heard*.json
+*.json.tmp
+
+llama-server.log
+__pycache__/
