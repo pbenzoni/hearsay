@@ -38,7 +38,7 @@ To pick an old one up again: --memory heard/<that file>.json
 heard.json counts every word from every session. It is only there to be looked at:
 a session can still only say what it has heard itself.
 """
-import argparse, atexit, json, os, re, shutil, signal, subprocess, sys, threading, time
+import argparse, atexit, codecs, json, os, re, shutil, signal, subprocess, sys, threading, time
 import unicodedata, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -76,7 +76,7 @@ HUBNESS = 0.5            # how much to hold a word's popularity against it. At 0
 
 # Left out of speech until heard. Pronouns for people are deliberately not here:
 # "I'm good, you?" should come out as "I love, I?" rather than "love?".
-# "not" is here, so it cannot deny anything until someone teaches it how.
+# "not" is left out only until it knows some way to say no, such as "no" or "never".
 STOP = set("""
 a an the and or but if so as than that this these those of to in on at by for with from into
 about up down out over under is am are was were be been being do does did has have had having
@@ -86,7 +86,30 @@ can't cannot couldn't shouldn't haven't hasn't hadn't
 """.split())
 
 
+# Slurs it will not learn, think about or repeat, in rot13 so they aren't sitting here in plain sight.
+# Ordinary swearing is welcome.
+BLOCKED = set(codecs.decode("""
+avttre avttn snttbg snt xvxr fcvp puvax tbbx jrgonpx genaal pbba cnxv entuernq gbjryurnq ornare
+ergneq ergneqrq furznyr
+""", "rot13").split())
+
+
 # ---------------------------------------------------------------- words
+
+def blocked(word):
+    w = word.lower().translate(str.maketrans("013457", "oieast"))
+    spellings = [re.sub(r"(.)\1{2,}", r, w) for r in (r"\1\1", r"\1")]     # "wooord" -> "woord", "word"
+    return any(p in BLOCKED or p.rstrip("sz") in BLOCKED for s in spellings for p in re.split(r"['-]", s))
+
+
+def clean(text):
+    text = unicodedata.normalize("NFC", text)
+    return re.sub(r"\w+(?:['\u2019-]\w+)*", lambda m: "..." if blocked(m[0].replace("\u2019", "'")) else m[0], text)
+
+
+def negative(key):
+    return key in ("no", "not", "never", "none", "nothing", "cannot") or key.endswith("n't")
+
 
 def split(text):
     """Text -> [(word, what follows it)]. A word is letters/digits, with inner ' or -."""
@@ -306,8 +329,11 @@ class Space:
         self.at = np.stack([places[k][0] for k in self.keys])
         self.hub = np.array([places[k][1] for k in self.keys])
 
-    def nearest(self, form):
-        return self.keys[int(np.argmax(self.at @ self.original(form) - HUBNESS * self.hub))]
+    def nearest(self, form, among=None):
+        """The closest heard word, or the closest of `among`."""
+        score = self.at @ self.original(form) - HUBNESS * self.hub
+        if among: score = np.where([k in among for k in self.keys], score, -np.inf)
+        return self.keys[int(np.argmax(score))]
 
 
 # ---------------------------------------------------------------- the piece
@@ -318,7 +344,7 @@ class Hearsay:
         self.space = Space(model, memory, drift)
         self.lines, self.tally, self.ever = opening, tally, {}
         if tally and os.path.exists(tally):
-            with open(tally, encoding="utf-8") as f: self.ever = json.load(f)
+            with open(tally, encoding="utf-8") as f: self.ever = {w: n for w, n in json.load(f).items() if not blocked(w)}
         self.open()
 
     def open(self):
@@ -347,6 +373,7 @@ class Hearsay:
     def speak(self, thought):
         """Say the thought using only heard words."""
         heard = self.memory.words
+        denials = {k for k in heard if negative(k)}
 
         def say(leave_out):
             out, start = [], True
@@ -354,6 +381,8 @@ class Hearsay:
                 key, p = word.lower(), pause(gap)
                 if key in heard:
                     out.append([heard[key]["form"], p])
+                elif denials and key in STOP and negative(key):     # "not", "don't": any way it knows to say no
+                    out.append([heard[self.space.nearest("not", denials)]["form"], p])
                 elif key not in leave_out:
                     out.append([heard[self.space.nearest(surface(word, start))]["form"], p])
                 elif out and p != " " and not ends_sentence(out[-1][1]):
@@ -375,7 +404,7 @@ class Hearsay:
 
     def reply(self, text, visitor=True):
         with self.lock:
-            text = text.strip()[:2000]
+            text = clean(text.strip()[:2000])
             self.learn(text)
             if self.memory.words:
                 thought = self.think(text)

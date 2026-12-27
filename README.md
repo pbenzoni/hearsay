@@ -34,6 +34,8 @@ Everything stays on your computer. Each time you start it, it begins a new sessi
 
 `heard.json` counts every word visitors have said across all sessions. It's only for show: press "Show every session" on the page to see it. It doesn't change what a session can say, and "Forget this session" and `--forget` don't touch it. Delete the file to clear it. If you show this in public, tell people it remembers what they say.
 
+It won't learn or repeat words on a short list of slurs (`BLOCKED` in `hearsay.py`). That is a word filter, not moderation: creative spellings and nasty combinations of ordinary words will get through.
+
 ## License
 
 The code is under the [MIT License](LICENSE).
