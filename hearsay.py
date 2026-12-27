@@ -14,8 +14,8 @@ Each reply happens in two steps:
               it has never heard are left out. Punctuation stays, so the pauses
               of the thought survive.
 
-It learns the words of a message after it has replied to it. The one exception
-is the very first message, because until then it has nothing to say.
+It learns the words of a message before it replies, so it can answer you in the
+words you have just given it.
 
 It wakes to two messages from a first visitor (OPENING), which say what it is and
 give it something to speak with. --silence skips them.
@@ -376,15 +376,13 @@ class Hearsay:
     def reply(self, text, visitor=True):
         with self.lock:
             text = text.strip()[:2000]
-            first = not self.memory.words
-            if first: self.learn(text)
+            self.learn(text)
             if self.memory.words:
                 thought = self.think(text)
                 spoken = self.speak(thought)
                 self.memory.talk = (self.memory.talk + [[text, thought]])[-HISTORY:]
             else:
                 thought, spoken = "", "..."     # it has never been given a word
-            if not first: self.learn(text)
             self.memory.save()
             if visitor and self.tally: self.count(text)
             return {"spoken": spoken, "thought": thought, **self.state()}
@@ -433,6 +431,7 @@ PAGE = r"""<!doctype html>
   @keyframes breathe { from { opacity: .3; } }
   .thought { display: none; padding: .35em .95em 0; font-size: .75em; }
   .meant .thought { display: block; }
+  .thought::before { content: "what it meant: "; opacity: .7; }
   form { grid-area: form; padding: 0 1.5rem 1.3rem; }
   .row { max-width: 52rem; margin: 0 auto; display: flex; gap: .7rem; }
   input { flex: 1; min-width: 0; padding: .5em .9em; font: inherit; font-size: var(--text); color: var(--tooth);
