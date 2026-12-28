@@ -569,8 +569,7 @@ PAGE = r"""<!doctype html>
   .word { position: absolute; left: 0; top: 0; font-size: var(--f, 1.05rem); white-space: nowrap;
           transition: translate .7s cubic-bezier(.3, .9, .3, 1), opacity .7s; }
   .word.used { outline: 3px solid var(--string); outline-offset: 2px; }
-  .wanted { font: 400 1rem Rubik, sans-serif; background: #dcdcdc; color: #5c5c5c; padding: .1em .35em;
-            text-decoration: line-through; }
+  .wanted { font: 400 1.1rem Rubik, sans-serif; opacity: .55; padding: 0 .2em; }
   #every { position: absolute; inset: 0 0 3rem; overflow-y: auto; padding: 1rem 1.2rem; display: none; flex-wrap: wrap;
            align-content: flex-start; align-items: center; gap: .5rem; }
   .everyone #every { display: flex; }
@@ -777,8 +776,9 @@ function drawStrings() {
     d += `<path class="string" d="M${x} ${y}Q${(x + u) / 2 + (v - y) * .12} ${(y + v) / 2 - (u - x) * .12} ${u} ${v}"/>`;
   }
   for (const g of ghosts) {
-    const [x, y] = mid(g.el), [u, v] = mid(g.to.el);
-    d += `<path class="slip" d="M${x} ${y}L${u} ${v}"/>`;
+    const [x, y] = mid(g.el), [u, v] = mid(g.to.el), dx = u - x, dy = v - y;
+    const edge = Math.min(1, g.el.offsetWidth / 2 / Math.abs(dx || 1), g.el.offsetHeight / 2 / Math.abs(dy || 1));
+    d += `<path class="slip" d="M${x + dx * edge} ${y + dy * edge}L${u} ${v}"/>`;
   }
   $("strings").innerHTML = d;
 }

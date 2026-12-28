@@ -31,7 +31,7 @@ To install llama.cpp: `winget install ggml.llamacpp` on Windows, `brew install l
 
 ## Voice
 
-The board beside the chat is its lexicon, with words of similar meaning near each other. Words outlined in red are the ones it used for the latest reply, joined in order by faint lines. A struck-out grey word is one it wanted but has never been given, with a red line to the word it used instead. When the board gets crowded, the words used least shrink and fade towards the edges, then leave the board. It still knows them and can still say them.
+The board beside the chat is its lexicon, with words of similar meaning near each other. Words outlined in red are the ones it used for the latest reply, joined in order by faint lines. A see-through word with no paper is one it wanted but has never been given, with a red line to the word it used instead. When the board gets crowded, the words used least shrink and fade towards the edges, then leave the board. It still knows them and can still say them.
 
 Press **Talk** to speak to it and **Speak aloud** to hear it. Every word has its own voice, because different people gave it those words. Talking needs Chrome, Edge or Safari, and a page on https or localhost. Browsers may send what you say to their maker's servers to turn it into text.
 
