@@ -62,13 +62,15 @@ THOUGHT_PROMPT = (
 )
 # The first two things it ever hears.
 OPENING = [
-    "Hey, you there? Weird day. My phone died so I walked home in the rain, and some old guy on the "
-    "corner was singing to his dog. No idea why, but it made me so happy.",
-    "Anyway, I made too much soup and nobody's here to eat it. What about you, did anything good happen?",
+    "Hey! My friend says you only know the words people have said to you. Is that true? That's kind of "
+    "sad, but kind of sweet too.",
+    "Okay, you can have some of mine. Rain, soup, my old dog, singing in the car, the sea at night, no, "
+    "maybe, sorry, I love you. What do you want to say?",
 ]
 MAX_THOUGHT_WORDS = 28   # longest thought, in words
 HISTORY = 12             # most past exchanges the model remembers when thinking...
 HISTORY_CHARS = 4000     # ...and most characters of them
+BOARD = 200              # most words sent to the page's board; how many fit depends on the screen
 WINDOW = 4               # words within this distance count as "heard beside"
 DRIFT = 0.3              # furthest a word can move towards its company (0 to 1)
 GRAMMAR = 0.1            # how much closer a word counts as being for the same part of speech
@@ -225,7 +227,8 @@ class Memory:
             old = self.words.get(key)
             if old and (start or old["form"] == key): form = old["form"]
             self.words[key] = {"form": form, "n": (old["n"] if old else 0) + 1, "last": self.turn,
-                               "beside": old["beside"] if old else {}, "kinds": old.get("kinds", {}) if old else {}}
+                               "beside": old["beside"] if old else {}, "kinds": old.get("kinds", {}) if old else {},
+                               "said": old.get("said", 0) if old else 0, "seen": self.turn}
             if kind: self.words[key]["kinds"][kind] = self.words[key]["kinds"].get(kind, 0) + 1
             keys.append(key)
             start = ends_sentence(pause(gap))
@@ -373,6 +376,26 @@ class Space:
         if among: score = np.where([k in among for k in self.keys], score, -np.inf)
         return self.keys[int(np.argmax(score))]
 
+    def board(self, used):
+        """Words to pin up, as [key, form, times heard, its closest neighbours on the board]:
+        first those it just used, then the rest from most to least used. Words said in the last
+        few messages are kept near the top, so new ones are seen before they slip away."""
+        words = self.memory.words
+        if not words: return []
+        def use(k):
+            w = words[k]
+            idle = self.memory.turn - w.get("seen", w["last"])
+            return np.log2(1 + w["n"] + w.get("said", 0)) + 5 * 0.8 ** idle
+
+        rest = sorted(words, key=use, reverse=True)
+        keys = list(dict.fromkeys([*used, *rest]))[:BOARD]
+        place = {k: i for i, k in enumerate(self.keys)}
+        rows = [place[k] for k in keys]
+        near = self.at[rows] @ self.at[rows].T - HUBNESS * self.hub[rows]
+        np.fill_diagonal(near, -np.inf)
+        return [[k, words[k]["form"], words[k]["n"], [keys[i] for i in np.argsort(-near[j])[:6] if i != j]]
+                for j, k in enumerate(keys)]
+
 
 # ---------------------------------------------------------------- the piece
 
@@ -381,6 +404,7 @@ class Hearsay:
         self.model, self.memory, self.lock = model, memory, threading.Lock()
         self.space = Space(model, memory, drift, grammar)
         self.lines, self.tally, self.ever = opening, tally, {}
+        self.board = self.space.board([])
         if tally and os.path.exists(tally):
             with open(tally, encoding="utf-8") as f: self.ever = {w: n for w, n in json.load(f).items() if not blocked(w)}
         self.open()
@@ -391,7 +415,7 @@ class Hearsay:
         said = []
         for line in self.lines:
             r = self.reply(line, visitor=False)
-            said.append([line, r["spoken"], r["thought"]])
+            said.append([line, r["spoken"], r["thought"], r["said"]])
         self.memory.opening = said
         self.memory.save()
 
@@ -408,8 +432,9 @@ class Hearsay:
             if stops: shape = shape[:stops[-1] + 1]
         return "".join(w + pause(g) for w, g in shape).strip()
 
-    def speak(self, thought):
-        """Say the thought using only heard words."""
+    def choose(self, thought):
+        """The thought in heard words only: [[heard word, pause, its key, the word it wanted], ...].
+        The last is "" when it could say exactly what it meant."""
         heard, pairs = self.memory.words, split(thought)
         parts = kinds(pairs)
         denials = {k for k in heard if negative(k)}
@@ -419,17 +444,23 @@ class Hearsay:
             for (word, gap), kind in zip(pairs, parts):
                 key, p = word.lower(), pause(gap)
                 if key in heard:
-                    out.append([heard[key]["form"], p])
+                    out.append([heard[key]["form"], p, key, ""])
                 elif denials and key in STOP and negative(key):     # "not", "don't": any way it knows to say no
-                    out.append([heard[self.space.nearest("not", denials)]["form"], p])
+                    near = self.space.nearest("not", denials)
+                    out.append([heard[near]["form"], p, near, word])
                 elif key not in leave_out:
-                    out.append([heard[self.space.nearest(surface(word, start), kind=kind)]["form"], p])
+                    near = self.space.nearest(surface(word, start), kind=kind)
+                    out.append([heard[near]["form"], p, near, word])
                 elif out and p != " " and not ends_sentence(out[-1][1]):
                     out[-1][1] = p          # hand the pause to the word before, unless it already ends a sentence
                 start = ends_sentence(p)
-            return "".join(w + p for w, p in out).strip()
+            return out
 
-        return say(STOP) or say(set()) or "..."
+        return say(STOP) or say(set())
+
+    def speak(self, thought):
+        """Say the thought using only heard words."""
+        return "".join(w + p for w, p, *_ in self.choose(thought)).strip() or "..."
 
     def remember(self, text, thought):
         """Add to what the model can look back on. When that is full, forget most of it at once:
@@ -456,22 +487,28 @@ class Hearsay:
             self.learn(text)
             if self.memory.words:
                 thought = self.think(text)
-                spoken = self.speak(thought)
+                said = self.choose(thought)
+                spoken = "".join(w + p for w, p, *_ in said).strip() or "..."
                 self.remember(text, thought)
+                for _, _, key, _ in said:
+                    w = self.memory.words[key]
+                    w["said"], w["seen"] = w.get("said", 0) + 1, self.memory.turn
             else:
-                thought, spoken = "", "..."     # it has never been given a word
+                thought, spoken, said = "", "...", []     # it has never been given a word
             self.memory.save()
             if visitor and self.tally: self.count(text)
-            return {"spoken": spoken, "thought": thought, **self.state()}
+            self.board = self.space.board([k for _, _, k, _ in said])
+            return {"spoken": spoken, "thought": thought, "said": said, **self.state()}
 
     def state(self):
         return {"words": [[w["form"], w["n"]] for w in self.memory.words.values()],
-                "ever": list(self.ever.items()), "opening": self.memory.opening}
+                "board": self.board, "ever": list(self.ever.items()), "opening": self.memory.opening}
 
     def reset(self):
         with self.lock:
             self.memory.clear()
             self.space.settle()
+            self.board = []
         self.open()
         return self.state()
 
@@ -483,59 +520,87 @@ PAGE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Hearsay</title>
 <style>
-  :root {
-    --mouth: #7a1c2e; --deep: #5c1121; --lip: #f6c3bd; --tooth: #fffaf3;
-    --text: clamp(1.15rem, 1rem + .4vw, 1.35rem);
-    font-family: "Gill Sans", "Gill Sans MT", Optima, Candara, "Trebuchet MS", sans-serif;
-  }
-  * { box-sizing: border-box; margin: 0; scrollbar-width: thin; scrollbar-color: var(--lip) transparent; }
-  body { height: 100vh; height: 100dvh; display: grid; background: var(--mouth); color: var(--lip);
-         grid-template: "nav nav" auto "chat words" minmax(0, 1fr) "form words" auto / minmax(0, 1fr) 19rem; }
-  nav { grid-area: nav; background: var(--deep); padding: .8rem 1.5rem; font-size: 1.1rem;
-        display: flex; flex-wrap: wrap; gap: .3rem 1.6rem; align-items: baseline; }
-  h1 { font-size: 1.5rem; font-weight: 600; color: var(--tooth); }
+  @font-face { font-family: Abril; src: url(/fonts/abril.woff2); }
+  @font-face { font-family: Alfa; src: url(/fonts/alfa.woff2); }
+  @font-face { font-family: Oswald; src: url(/fonts/oswald.woff2); font-weight: 700; }
+  @font-face { font-family: Bowlby; src: url(/fonts/bowlby.woff2); }
+  @font-face { font-family: Elite; src: url(/fonts/elite.woff2); }
+  @font-face { font-family: Rubik; src: url(/fonts/rubik.woff2); font-weight: 400 700; }
+  :root { --board: #f5c518; --ink: #1b1b1b; --paper: #fff; --string: #c4231f;
+          font-family: Rubik, "Segoe UI", system-ui, sans-serif; }
+  * { box-sizing: border-box; margin: 0; }
+  body { height: 100vh; height: 100dvh; overflow: hidden; display: grid; background: var(--board); color: var(--ink);
+         grid-template: "nav nav" auto "chat map" minmax(0, 1fr) "form map" auto / minmax(0, 2fr) minmax(0, 3fr); }
+  nav { grid-area: nav; padding: .9rem 1.6rem; display: flex; flex-wrap: wrap; gap: .2rem 1.5rem; align-items: baseline;
+        position: relative; z-index: 3; }
+  h1 { font-size: 1.5rem; font-weight: 700; }
   #count { margin-right: auto; }
-  #chat { grid-area: chat; overflow-y: auto; padding: 1.5rem; }
-  #log { max-width: 52rem; min-height: 100%; margin: 0 auto; font-size: var(--text); line-height: 1.35;
-         display: flex; flex-direction: column; justify-content: flex-end; gap: .7em; overflow-wrap: anywhere; }
-  .you, .it { max-width: 82%; }
-  .you { align-self: flex-end; }
-  .it { align-self: flex-start; }
-  .bubble { padding: .5em .85em; border-radius: 1.1em; white-space: pre-wrap; min-height: 2.35em; }
-  .you .bubble { background: var(--lip); color: var(--deep); border-bottom-right-radius: .25em; }
-  .it .bubble { background: var(--deep); color: var(--tooth); border-bottom-left-radius: .25em; }
-  .waiting .bubble::after { content: "\2026"; animation: breathe 1.2s infinite alternate; }
-  @keyframes breathe { from { opacity: .3; } }
-  .thought { display: none; padding: .35em .95em 0; font-size: .75em; }
+  button { font: inherit; color: var(--ink); background: none; border: 0; padding: .35em 0; cursor: pointer;
+           text-decoration: underline; text-underline-offset: .2em; }
+  button:hover { text-decoration-thickness: 3px; }
+  button:focus-visible { outline: 3px solid #1f4fd8; outline-offset: 2px; }
+  input:focus { outline: 2px solid var(--ink); }
+
+  #chat { grid-area: chat; overflow-y: auto; padding: .8rem 1.6rem 1.2rem; position: relative; z-index: 2;
+          scrollbar-width: thin; scrollbar-color: #1b1b1b66 transparent; }
+  #log { min-height: 100%; display: flex; flex-direction: column; justify-content: flex-end; gap: 1rem;
+         overflow-wrap: anywhere; }
+  .you { align-self: flex-end; max-width: 88%; }
+  .you .bubble { background: var(--paper); padding: .55em .85em; font-size: 1.15rem; line-height: 1.35; }
+  .it { align-self: flex-start; max-width: 100%; }
+  .it .bubble { display: flex; flex-wrap: wrap; align-items: center; gap: .3em .28em; font-size: 1.25rem; min-height: 1.6em; }
+  .it.latest .bubble { font-size: var(--size, 2rem); padding-top: .25em; }
+  .waiting .bubble::after { content: "\2026"; background: var(--paper); padding: 0 .5em; animation: breathe 1.2s infinite alternate; }
+  @keyframes breathe { from { opacity: .35; } }
+  .thought { display: none; margin-top: .6rem; font-size: 1.05rem; line-height: 1.35; }
   .meant .thought { display: block; }
-  .thought::before { content: "what it meant: "; opacity: .7; }
-  form { grid-area: form; padding: 0 1.5rem 1.3rem; }
-  .row { max-width: 52rem; margin: 0 auto; display: flex; gap: .7rem; }
-  input { flex: 1; min-width: 0; padding: .5em .9em; font: inherit; font-size: var(--text); color: var(--tooth);
-          background: var(--deep); border: 2px solid var(--lip); border-radius: 1.1em; }
-  input::placeholder { color: var(--lip); opacity: .8; }
-  input:focus { outline: none; border-color: var(--tooth); }
-  #lexicon { grid-area: words; background: var(--deep); border-left: 1px solid var(--mouth); overflow-y: auto;
-           padding: 1.2rem 1.3rem; line-height: 1.35; font-size: 1.05rem; overflow-wrap: anywhere; }
-  h2 { font-size: 1.1rem; font-weight: 600; color: var(--tooth); margin-bottom: .5rem; }
-  #words span { margin-right: .55em; display: inline-block; max-width: 100%; }
-  #words .new { color: var(--tooth); text-decoration: underline; text-underline-offset: .2em; }
-  button { font: inherit; color: var(--lip); background: none; border: 0; padding: .3em 0;
-           text-decoration: underline; text-underline-offset: .2em; cursor: pointer; }
-  button:hover { color: var(--tooth); }
-  .row button { font-size: var(--text); padding: 0 1em; border-radius: 1.1em; background: var(--lip);
-                color: var(--deep); text-decoration: none; }
-  .row button:hover { background: var(--tooth); color: var(--deep); }
-  button:focus-visible { outline: 2px solid var(--tooth); outline-offset: 3px; }
-  @media (max-width: 760px) {
-    body { grid-template: "nav" auto "words" auto "chat" minmax(0, 1fr) "form" auto / minmax(0, 1fr); }
-    nav { padding: .7rem 1rem; }
-    #lexicon { max-height: 18vh; padding: .2rem 1rem .7rem; border: 0; }
-    #chat { padding: 1rem; }
-    form { padding: 0 1rem 1rem; }
-    .you, .it { max-width: 90%; }
+  .thought::before { content: "what it meant: "; }
+
+  .scrap { display: inline-block; line-height: 1.15; padding: .08em .24em; position: relative; white-space: nowrap;
+           max-width: 100%; overflow-wrap: anywhere; }
+  .s0 { background: #fff; color: #1b1b1b; font-family: Abril, Georgia, serif; }
+  .s1 { background: #d22b2b; color: #fff; font-family: Alfa, Rockwell, Georgia, serif; }
+  .s2 { background: #1f4fd8; color: #fff; font-family: Oswald, Impact, sans-serif; font-weight: 700; }
+  .s3 { background: #1b1b1b; color: #f5c518; font-family: Bowlby, "Arial Black", sans-serif; }
+  .s4 { background: #f7b6c8; color: #1b1b1b; font-family: Elite, "Courier New", monospace; }
+  .s5 { background: #1e7a4c; color: #fff; font-family: Rubik, sans-serif; font-weight: 700; }
+  .pin::before { content: ""; position: absolute; left: 50%; top: 0; width: 13px; height: 13px; margin: -7px 0 0 -7px;
+                 border-radius: 50%; background: var(--string); border: 2px solid var(--paper); z-index: 1; }
+
+  #map { grid-area: map; position: relative; overflow: hidden; }
+  #lexicon { position: absolute; left: 1.2rem; bottom: 1rem; font-size: 1.1rem; font-weight: 700; z-index: 2; }
+  .word { position: absolute; left: 0; top: 0; font-size: var(--f, 1.05rem); white-space: nowrap;
+          transition: translate .7s cubic-bezier(.3, .9, .3, 1), opacity .7s; }
+  .word.gone { background: var(--board); color: var(--ink); font: 400 1.05rem Rubik, sans-serif; outline: 2px dashed var(--ink); }
+  .wanted { font: 400 1rem Rubik, sans-serif; background: #dcdcdc; color: #5c5c5c; padding: .1em .35em;
+            text-decoration: line-through; }
+  #every { position: absolute; inset: 0 0 3rem; overflow-y: auto; padding: 1rem 1.2rem; display: none; flex-wrap: wrap;
+           align-content: flex-start; align-items: center; gap: .5rem; }
+  .everyone #every { display: flex; }
+  .everyone .word, .everyone #strings { display: none; }
+  #strings { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; fill: none; }
+  .string { stroke: var(--string); stroke-width: 2; }
+  .slip { stroke: var(--ink); stroke-width: 2; stroke-dasharray: 3 5; }
+
+  form { grid-area: form; padding: 0 1.6rem 1.4rem; display: flex; gap: .6rem; position: relative; z-index: 2; }
+  input { flex: 1; min-width: 0; height: 3.2rem; padding: 0 .9rem; font: inherit; font-size: 1.2rem; color: var(--ink);
+          background: var(--paper); border: 3px solid var(--ink); border-radius: 0; }
+  input::placeholder { color: #5c5c5c; }
+  form button { height: 3.2rem; padding: 0 1.1rem; font-size: 1.15rem; font-weight: 700; background: var(--ink);
+                color: var(--paper); text-decoration: none; }
+  form button:hover { background: #000; text-decoration: underline; }
+
+  @media (max-width: 820px) {
+    body { grid-template: "nav" auto "map" 40% "chat" minmax(0, 1fr) "form" auto / minmax(0, 1fr); }
+    nav { padding: .5rem 1rem 0; gap: 0 1rem; font-size: .95rem; }
+    h1 { font-size: 1.25rem; }
+    #chat { padding: .8rem 1rem; }
+    form { padding: 0 1rem 1rem; gap: .4rem; }
+    form button { padding: 0 .8rem; }
+    .word { --f: .9rem; }
+    #lexicon { left: 1rem; bottom: .2rem; font-size: .95rem; }
   }
-  @media (prefers-reduced-motion: reduce) { .waiting .bubble::after { animation: none; } }
+  @media (prefers-reduced-motion: reduce) { .waiting .bubble::after { animation: none; } .word { transition: none; } }
 </style>
 </head>
 <body>
@@ -547,17 +612,18 @@ PAGE = r"""<!doctype html>
   <button id="all" type="button" aria-pressed="false">Show every session</button>
   <button id="reset" type="button">Forget this session</button>
 </nav>
+<svg id="strings" aria-hidden="true"></svg>
 <main id="chat"><div id="log" role="log"></div></main>
-<form><div class="row">
+<form>
   <input id="say" aria-label="Say something" placeholder="Say something" autocomplete="off" autofocus>
   <button id="mic" type="button" hidden>Talk</button>
   <button>Say</button>
-</div></form>
-<aside id="lexicon"><h2>Lexicon</h2><div id="words"></div></aside>
+</form>
+<section id="map" aria-labelledby="lexicon"><div id="every"></div><h2 id="lexicon">Lexicon</h2></section>
 <script>
 const $ = id => document.getElementById(id);
 const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
-let known = new Set(), busy = false, now = {words: [], ever: []}, everyone = false;
+let busy = false, now = {words: [], ever: [], board: []}, everyone = false;
 
 const wait = ms => new Promise(r => setTimeout(r, ms));
 async function post(path, body) {
@@ -570,21 +636,6 @@ async function post(path, body) {
 }
 const toEnd = () => { $("chat").scrollTop = $("chat").scrollHeight; };
 
-function drawWords(state, mark) {
-  now = state;
-  const words = everyone ? state.ever : state.words, n = `${words.length} word${words.length === 1 ? "" : "s"}`;
-  $("count").textContent = everyone ? `Visitors have said ${n} to it.`
-    : words.length === 0 ? "It has never heard a word." : `It knows ${n}.`;
-  $("words").replaceChildren(...words.map(([w, n]) => {
-    const s = document.createElement("span");
-    s.textContent = w;
-    s.style.fontSize = Math.min(2.6, 1 + Math.log2(n) * 0.28) + "em";   // said more, looms larger
-    if (mark && !known.has(w)) s.className = "new";
-    return s;
-  }));
-  known = new Set(words.map(([w]) => w));
-}
-
 function part(kind, text) {
   const d = document.createElement("div");
   d.className = kind;
@@ -592,55 +643,246 @@ function part(kind, text) {
   return d;
 }
 
+// ---- scraps. A word always looks the same, and sounds the same, wherever it turns up.
+function hash(word) {
+  let h = 7;
+  for (const c of word.toLowerCase()) h = (h * 31 + c.codePointAt(0)) >>> 0;
+  return (h ^ (h >>> 13)) >>> 0;
+}
+function scrap(key, text) {
+  const s = document.createElement("span"), h = hash(key);
+  s.className = "scrap s" + h % 6;
+  s.style.rotate = (h >>> 4) % 7 - 3 + "deg";
+  s.textContent = text;
+  return s;
+}
+
+// ---- the board. Words settle near the words the model thinks are closest to them.
+const pinned = new Map();       // key -> {el, x, y, w, h, near}
+let ghosts = [], links = [];    // what the latest reply wanted to say, and the string for it
+
+function drawBoard(said = []) {
+  const box = $("map").getBoundingClientRect(), W = box.width, H = box.height;
+  const small = innerWidth <= 820, used = new Set(said.map(s => s[2]));
+  const room = Math.max(12, Math.floor(W * H / (small ? 4200 : 7400)));
+  // Past a comfortable number, the least used words shrink, fade and drift to the edge, then go.
+  const soft = Math.round(room * .9), most = Math.round(room * 1.4);
+  const show = now.board.slice(0, Math.max(most, used.size)), keys = new Set(show.map(b => b[0]));
+  for (const [k, p] of pinned) if (!keys.has(k)) {
+    pinned.delete(k);
+    p.el.classList.add("leaving");
+    p.el.style.opacity = 0;
+    setTimeout(() => p.el.remove(), 750);
+  }
+  for (const g of ghosts) g.el.remove();
+  ghosts = [];
+  const fresh = [];
+  for (const [i, [key, form, n, near]] of show.entries()) {
+    let p = pinned.get(key);
+    if (!p) {
+      p = {el: scrap(key, form), x: null};
+      p.el.classList.add("word");
+      $("map").append(p.el);
+      pinned.set(key, p);
+      fresh.push(p);
+    }
+    p.near = near.filter(k => keys.has(k)).slice(0, 3);
+    p.fade = used.has(key) ? 0 : Math.max(0, (i + 1 - soft) / (most - soft));
+    p.el.style.opacity = 1 - .75 * p.fade;
+    p.key = key;
+    p.el.classList.toggle("gone", used.has(key));
+    p.el.style.fontSize = used.has(key) ? "" : `calc(var(--f, 1.05rem) * ${Math.min(1.5, 1 + Math.log2(n) * .12) * (1 - .45 * p.fade)})`;
+  }
+  const seen = new Set();
+  for (const [, , key, wanted] of said) {
+    const id = wanted.toLowerCase() + ">" + key;
+    if (!wanted || !pinned.has(key) || seen.has(id)) continue;
+    seen.add(id);
+    const g = {el: part("word wanted", wanted), fade: 0, near: [], to: pinned.get(key), key: "?" + id, x: null};
+    g.el.title = "Nobody has given it this word";
+    $("map").append(g.el);
+    ghosts.push(g);
+    fresh.push(g);
+  }
+  for (const p of fresh) {
+    const h = hash(p.key), by = p.to?.x != null ? p.to : p.near.map(k => pinned.get(k)).find(q => q?.x != null);
+    p.x = by ? by.x + (h % 90) - 45 : W * (.1 + .8 * (h % 997) / 997);
+    p.y = by ? by.y + ((h >>> 9) % 70) - 35 : H * (.1 + .8 * ((h >>> 10) % 991) / 991);
+  }
+  const all = [...pinned.values(), ...ghosts];
+  for (const p of all) { p.w = p.el.offsetWidth + 12; p.h = p.el.offsetHeight + 11; }
+  settle(all, W, H - (small ? 24 : 40));
+  for (const p of fresh) { p.el.style.transition = "none"; }
+  for (const p of all) p.el.style.translate = `${p.x - p.w / 2 + 6}px ${p.y - p.h / 2 + 5}px`;
+  void $("map").offsetWidth;
+  for (const p of fresh) p.el.style.transition = "";
+}
+
+function settle(all, W, H) {
+  const words = all.filter(p => !p.to), reach = Math.sqrt(W * H / all.length);
+  const inside = p => {
+    p.x = Math.max(p.w / 2 + 8, Math.min(W - p.w / 2 - 8, p.x));
+    p.y = Math.max(p.h / 2 + 4, Math.min(H - p.h / 2 - 4, p.y));
+  };
+  const pull = (p, q, far, force, both) => {
+    const dx = q.x - p.x, dy = q.y - p.y, d = Math.hypot(dx, dy) || 1, f = (d - far) / d * force;
+    p.x += dx * f; p.y += dy * f;
+    if (both) { q.x -= dx * f; q.y -= dy * f; }
+  };
+  for (let step = 0; step < 160; step++) {                  // draw neighbours together, push the rest apart
+    const heat = 1 - step / 160;
+    for (const p of words) for (const k of p.near) pull(p, pinned.get(k), reach * .8, .06 * heat, true);
+    for (let i = 0; i < words.length; i++) for (let j = 0; j < i; j++) {
+      const a = words[i], b = words[j], dx = a.x - b.x || .1, dy = a.y - b.y || .1, d2 = dx * dx + dy * dy;
+      if (d2 > reach * reach * 6) continue;
+      const f = Math.min(4, reach * reach * .25 / d2) * heat, d = Math.sqrt(d2);
+      a.x += dx / d * f; a.y += dy / d * f; b.x -= dx / d * f; b.y -= dy / d * f;
+    }
+    words.forEach(inside);
+  }
+  for (const [axis, size] of [["x", W], ["y", H]]) {         // then ease them out to fill the whole board
+    [...words].sort((a, b) => a[axis] - b[axis]).forEach((p, i) =>
+      { p[axis] = p[axis] * .3 + size * (i + .5) / words.length * .7; });
+  }
+  if (words.some(p => p.fade)) for (const p of words) {      // little-used words to the edge, the rest further in
+    const u = p.x / W * 2 - 1, v = p.y / H * 2 - 1, m = Math.max(Math.abs(u), Math.abs(v), .01);
+    const k = p.fade ? (m + (1 - m) * (.5 + .5 * p.fade)) / m : .82;
+    p.x = W * (1 + u * k) / 2; p.y = H * (1 + v * k) / 2;
+  }
+  for (const g of all) if (g.to) {                          // what it wanted sits beside what it had
+    const a = hash(g.key) % 628 / 100;
+    g.x = g.to.x + Math.cos(a) * 80; g.y = g.to.y + Math.sin(a) * 48;
+  }
+  for (let step = 0; step < 400; step++) {                  // and make sure nothing covers anything
+    for (const g of all) if (g.to && step < 170) pull(g, g.to, 66, .12);
+    let touching = false;
+    for (let i = 0; i < all.length; i++) for (let j = 0; j < i; j++) {
+      const a = all[i], b = all[j], dx = a.x - b.x || .1, dy = a.y - b.y || .1;
+      const ox = (a.w + b.w) / 2 - Math.abs(dx), oy = (a.h + b.h) / 2 - Math.abs(dy);
+      if (ox <= 0 || oy <= 0) continue;
+      touching = true;
+      if (ox < oy) { const s = Math.sign(dx) * ox / 2; a.x += s; b.x -= s; }
+      else { const s = Math.sign(dy) * oy / 2; a.y += s; b.y -= s; }
+    }
+    all.forEach(inside);
+    if (!touching && step > 170) break;
+  }
+}
+
+// ---- string, from the word it wanted, to the word it had, to where that word was said
+function drawStrings() {
+  const view = $("chat").getBoundingClientRect(), mid = e => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2, r]; };
+  let d = "";
+  for (const g of ghosts) {
+    const [x, y] = mid(g.el), [u, v] = mid(g.to.el);
+    d += `<path class="slip" d="M${x} ${y}L${u} ${v}"/>`;
+  }
+  for (const [el, key] of links) {
+    const from = pinned.get(key);
+    if (!from) continue;
+    const [x, y] = mid(from.el), [u, , r] = mid(el);
+    if (r.top < view.top - 4 || r.top > view.bottom) continue;
+    d += `<path class="string" d="M${x} ${y}Q${(x + u) / 2} ${Math.max(y, r.top) + 30} ${u} ${r.top}"/>`;
+  }
+  $("strings").innerHTML = d;
+}
+let until = 0;
+function follow(ms = 0) {                                   // keep the string attached while things move
+  const running = performance.now() < until;
+  until = Math.max(until, performance.now() + ms);
+  if (running) return;
+  const tick = () => { drawStrings(); if (performance.now() < until) requestAnimationFrame(tick); };
+  tick();
+}
+$("chat").addEventListener("scroll", () => follow());
+$("map").addEventListener("transitionend", () => follow());
+new ResizeObserver(() => { drawBoard(latest); follow(800); }).observe($("map"));
+document.fonts.ready.then(() => { drawBoard(latest); follow(800); });
+
+// ---- talking
+let latest = [];
+function draw(state, said) {
+  now = state;
+  const words = everyone ? state.ever : state.words, n = `${words.length} word${words.length === 1 ? "" : "s"}`;
+  $("count").textContent = everyone ? `Visitors have said ${n} to it.`
+    : words.length === 0 ? "It has never heard a word." : `It knows ${n}.`;
+  $("every").replaceChildren(...state.ever.map(([w, n]) => {
+    const s = scrap(w, w);
+    s.style.fontSize = Math.min(2.6, 1.1 + Math.log2(n) * .28) + "rem";
+    return s;
+  }));
+  if (said) latest = said;
+  drawBoard(latest);
+  follow(800);
+}
+
 function message(who, text) {
   const m = part(who, "");
   m.append(part("bubble", text));
   $("log").append(m);
   toEnd();
+  follow();
   return m;
 }
 
+function begin(it, said) {                                  // make this the big, pinned-up reply
+  for (const m of document.querySelectorAll(".latest")) {
+    m.classList.remove("latest");
+    for (const s of m.querySelectorAll(".pin")) s.classList.remove("pin");
+  }
+  it.classList.add("latest");
+  it.style.setProperty("--size", said.length <= 6 ? "clamp(2rem, 3.4vw, 3.2rem)" : said.length <= 14 ? "clamp(1.6rem, 2.2vw, 2.1rem)" : "1.5rem");
+  links = [];
+}
+function addWord(it, [form, gap, key]) {
+  const s = scrap(key, form + gap.trimEnd());
+  s.classList.add("pin");
+  it.firstChild.append(s, " ");
+  links.push([s, key]);
+  toEnd();
+  follow();
+}
+
+async function speak(it, said) {
+  begin(it, said);
+  if (!said.length) { it.firstChild.textContent = "..."; return; }
+  for (const w of said) {
+    addWord(it, w);
+    if (waiting.length || (still && !aloud)) continue;       // someone is already saying something else: hurry up
+    const end = w[1].trim().slice(-1);
+    if (aloud) { await say(w[0]); await wait(".?!".includes(end || " ") ? 350 : end ? 180 : 0); continue; }
+    await wait(!end ? 190 : ".?!".includes(end) ? 750 : 430);
+  }
+}
+
 function drawOpening(lines) {
-  const later = [...$("log").children];     // anything said before the opening arrived
-  for (const [said, spoken, thought] of lines) {
+  const later = [...$("log").children];                     // anything said before the opening arrived
+  for (const [said, spoken, thought, words = []] of lines) {
     message("you", said);
-    message("it", spoken).append(part("thought", thought));
+    const it = message("it", "");
+    if (!later.length) { begin(it, words); latest = words; }
+    for (const w of words) addWord(it, w);
+    if (!words.length) it.firstChild.textContent = spoken;    // saved by an older version
+    it.append(part("thought", thought));
   }
   $("log").append(...later);
+  if (lines.length && !later.length) drawBoard(latest);
   toEnd();
+  follow(800);
 }
 
-async function speak(box, text) {
-  if (still && !aloud) { box.textContent = text; return toEnd(); }
-  for (const word of text.match(/\S+\s*/g) || []) {
-    box.textContent += word;
-    toEnd();
-    if (waiting.length) continue;       // someone is already saying something else: hurry up
-    if (aloud) await say(word);
-    const end = word.trim().slice(-1);
-    if (aloud) { await wait(".?!".includes(end) ? 350 : ",;:\u2014".includes(end) ? 180 : 0); continue; }
-    await wait(".?!".includes(end) ? 750 : ",;:\u2014".includes(end) ? 430 : 170);
-  }
-}
-
-// ---- voice. Each word always comes out in the same voice, but different words get different
-// voices, because different people gave them.
+// ---- voice. Different words get different voices, because different people gave them.
 const synth = window.speechSynthesis, Listener = window.SpeechRecognition || window.webkitSpeechRecognition;
 let aloud = false, ear = null;
 
 function say(word) {
   return new Promise(done => {
-    const text = word.replace(/[^\p{L}\p{M}\p{N}'-]/gu, "");
-    if (!text) return done();
-    let h = 7;
-    for (const c of text.toLowerCase()) h = (h * 31 + c.codePointAt(0)) >>> 0;
-    const all = synth.getVoices(), mine = all.filter(v => v.lang.slice(0, 2) === "en");
-    const voices = mine.length ? mine : all;
-    const u = new SpeechSynthesisUtterance(text);
+    const h = hash(word), all = synth.getVoices(), mine = all.filter(v => v.lang.slice(0, 2) === "en");
+    const voices = mine.length ? mine : all, u = new SpeechSynthesisUtterance(word);
     if (voices.length) u.voice = voices[h % voices.length];
     u.rate = 1.25;
     u.pitch = 0.7 + (h >>> 8) % 7 / 10;
-    const limit = setTimeout(done, 2500);         // some browsers never say they have finished
+    const limit = setTimeout(done, 2500);                   // some browsers never say they have finished
     u.onend = u.onerror = () => { clearTimeout(limit); done(); };
     synth.speak(u);
   });
@@ -700,13 +942,15 @@ async function answer(text, yours) {
     const r = await post("/say", {text});
     if (r.error) throw Error(r.error);
     it.className = "it";
-    drawWords(r, true);
-    await speak(it.firstChild, r.spoken);
+    links = [];
+    draw(r, r.said);
+    await speak(it, r.said);
     it.append(part("thought", r.thought));
     toEnd();
   } catch (err) {
+    console.error(err);
     it.className = "it";
-    it.firstChild.textContent = "The model stopped answering. Restart hearsay.py, then say it again.";
+    it.firstChild.textContent = "The model stopped answering. Wait a moment, then say it again.";
     waiting.length = 0;
     $("say").value = text;
   }
@@ -717,14 +961,15 @@ $("meant").addEventListener("click", () => {
   $("meant").setAttribute("aria-pressed", show);
   $("meant").textContent = show ? "Hide what it meant" : "Show what it meant";
   toEnd();
+  follow();
   $("say").focus();
 });
 
 $("all").addEventListener("click", () => {
-  everyone = !everyone;
+  everyone = document.body.classList.toggle("everyone");
   $("all").setAttribute("aria-pressed", everyone);
   $("all").textContent = everyone ? "Show this session" : "Show every session";
-  drawWords(now);
+  draw(now);
   $("say").focus();
 });
 
@@ -732,25 +977,35 @@ $("reset").addEventListener("click", async () => {
   if (busy || !confirm("Forget every word from this session?")) return;
   busy = true;
   $("log").replaceChildren();
-  $("words").replaceChildren();
+  links = [];
+  draw({words: [], ever: now.ever, board: []}, []);
   $("count").textContent = "Forgetting.";
   try {
     const s = await post("/reset", {});
     if (s.error) throw Error(s.error);
-    drawWords(s);
+    draw(s);
     drawOpening(s.opening);
   } catch (err) {
-    message("it", "The model stopped answering. Restart hearsay.py.");
+    message("it", "The model stopped answering. Wait a moment, then try again.");
   }
   busy = false;
   $("say").focus();
 });
 
-fetch("/state").then(r => r.json()).then(s => { drawWords(s); drawOpening(s.opening); });
+fetch("/state").then(r => r.json()).then(s => { draw(s); drawOpening(s.opening); });
 </script>
 </body>
 </html>
 """
+
+
+def load_fonts():
+    folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+    names = [f for f in os.listdir(folder) if f.endswith(".woff2")] if os.path.isdir(folder) else []
+    return {"/fonts/" + f: open(os.path.join(folder, f), "rb").read() for f in names}
+
+
+FONTS = load_fonts()
 
 
 def serve(piece, port):
@@ -766,6 +1021,7 @@ def serve(piece, port):
         def do_GET(self):
             if self.path == "/": self.send(PAGE.encode(), "text/html; charset=utf-8")
             elif self.path == "/state": self.send(piece.state())
+            elif self.path in FONTS: self.send(FONTS[self.path], "font/woff2")
             else: self.send({"error": "not found"}, code=404)
 
         def do_POST(self):
@@ -789,7 +1045,7 @@ def serve(piece, port):
 
 
 def terminal(piece):
-    for said, spoken, _ in piece.memory.opening:
+    for said, spoken, *_ in piece.memory.opening:
         print(f"you  {said}\n\nit   {spoken}\n")
     print("Say something. Ctrl-C to leave.\n")
     while True:
