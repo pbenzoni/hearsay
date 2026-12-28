@@ -526,6 +526,17 @@ PAGE = r"""<!doctype html>
   @font-face { font-family: Bowlby; src: url(/fonts/bowlby.woff2); }
   @font-face { font-family: Elite; src: url(/fonts/elite.woff2); }
   @font-face { font-family: Rubik; src: url(/fonts/rubik.woff2); font-weight: 400 700; }
+  @font-face { font-family: Playfair; src: url(/fonts/playfair.woff2); size-adjust: 105%; }
+  @font-face { font-family: Bebas; src: url(/fonts/bebas.woff2); size-adjust: 118%; }
+  @font-face { font-family: Lobster; src: url(/fonts/lobster.woff2); size-adjust: 108%; }
+  @font-face { font-family: Courier; src: url(/fonts/courier.woff2); size-adjust: 105%; }
+  @font-face { font-family: Rye; src: url(/fonts/rye.woff2); }
+  @font-face { font-family: Fraktur; src: url(/fonts/fraktur.woff2); size-adjust: 118%; }
+  @font-face { font-family: Marker; src: url(/fonts/marker.woff2); }
+  @font-face { font-family: Shrikhand; src: url(/fonts/shrikhand.woff2); }
+  @font-face { font-family: Limelight; src: url(/fonts/limelight.woff2); }
+  @font-face { font-family: Righteous; src: url(/fonts/righteous.woff2); }
+  @font-face { font-family: Graduate; src: url(/fonts/graduate.woff2); }
   :root { --board: #f5c518; --ink: #1b1b1b; --paper: #fff; --string: #c4231f;
           font-family: Rubik, "Segoe UI", system-ui, sans-serif; }
   * { box-sizing: border-box; margin: 0; }
@@ -548,8 +559,8 @@ PAGE = r"""<!doctype html>
   .you { align-self: flex-end; max-width: 88%; }
   .you .bubble { background: var(--paper); padding: .55em .85em; font-size: 1.15rem; line-height: 1.35; }
   .it { align-self: flex-start; max-width: 100%; }
-  .it .bubble { display: flex; flex-wrap: wrap; align-items: center; gap: .3em .28em; font-size: 1.25rem; min-height: 1.6em; }
-  .it.latest .bubble { font-size: var(--size, 2rem); padding-top: .25em; }
+  .it .bubble { display: flex; flex-wrap: wrap; align-items: center; gap: .3em .28em; font-size: 1.05rem; min-height: 1.6em; }
+  .it.latest .bubble { font-size: var(--size, 1.5rem); padding-top: .25em; }
   .waiting .bubble::after { content: "\2026"; background: var(--paper); padding: 0 .5em; animation: breathe 1.2s infinite alternate; }
   @keyframes breathe { from { opacity: .35; } }
   .thought { display: none; margin-top: .6rem; font-size: 1.05rem; line-height: 1.35; }
@@ -557,12 +568,41 @@ PAGE = r"""<!doctype html>
 
   .scrap { display: inline-block; line-height: 1.15; padding: .08em .24em; position: relative; white-space: nowrap;
            max-width: 100%; overflow-wrap: anywhere; }
-  .s0 { background: #fff; color: #1b1b1b; font-family: Abril, Georgia, serif; }
-  .s1 { background: #d22b2b; color: #fff; font-family: Alfa, Rockwell, Georgia, serif; }
-  .s2 { background: #1f4fd8; color: #fff; font-family: Oswald, Impact, sans-serif; font-weight: 700; }
-  .s3 { background: #1b1b1b; color: #f5c518; font-family: Bowlby, "Arial Black", sans-serif; }
-  .s4 { background: #f7b6c8; color: #1b1b1b; font-family: Elite, "Courier New", monospace; }
-  .s5 { background: #1e7a4c; color: #fff; font-family: Rubik, sans-serif; font-weight: 700; }
+  .c0 { background: #fff; color: #1b1b1b; }
+  .c1 { background: #1b1b1b; color: #f5c518; }
+  .c2 { background: #d22b2b; color: #fff; }
+  .c3 { background: #1f4fd8; color: #fff; }
+  .c4 { background: #f7b6c8; color: #1b1b1b; }
+  .c5 { background: #1e7a4c; color: #fff; }
+  .c6 { background: #14213d; color: #f7b6c8; }
+  .c7 { background: #fff3d6; color: #b81f1b; }
+  .c8 { background: #a9d6f5; color: #14213d; }
+  .c9 { background: #f26a1b; color: #1b1b1b; }
+  .c10 { background: #bfe8cf; color: #14502f; }
+  .c11 { background: #5b2a86; color: #fff; }
+  .c12 { background: #d9c2f0; color: #3d1a63; }
+  .c13 { background: #0e6f78; color: #fff; }
+  .c14 { background: #6b3a1e; color: #ffe3b8; }
+  .c15 { background: #e6e1d6; color: #1b1b1b; }
+  .c16 { background: #7a1730; color: #ffd9df; }
+  .c17 { background: #cf2277; color: #fff; }
+  .f0 { font-family: Abril, Georgia, serif; }
+  .f1 { font-family: Alfa, Rockwell, serif; }
+  .f2 { font-family: Oswald, sans-serif; font-weight: 700; }
+  .f3 { font-family: Bowlby, sans-serif; }
+  .f4 { font-family: Elite, "Courier New", monospace; }
+  .f5 { font-family: Rubik, sans-serif; font-weight: 700; }
+  .f6 { font-family: Playfair, Georgia, serif; }
+  .f7 { font-family: Bebas, sans-serif; }
+  .f8 { font-family: Lobster, cursive; }
+  .f9 { font-family: Courier, "Courier New", monospace; }
+  .f10 { font-family: Rye, Rockwell, serif; }
+  .f11 { font-family: Fraktur, Georgia, serif; }
+  .f12 { font-family: Marker, cursive; }
+  .f13 { font-family: Shrikhand, cursive; }
+  .f14 { font-family: Limelight, sans-serif; }
+  .f15 { font-family: Righteous, sans-serif; }
+  .f16 { font-family: Graduate, Rockwell, serif; }
 
   #map { grid-area: map; position: relative; overflow: hidden; }
   #lexicon { position: absolute; left: 1.2rem; bottom: 1rem; font-size: 1.1rem; font-weight: 700; z-index: 2; }
@@ -571,7 +611,8 @@ PAGE = r"""<!doctype html>
   .word.used { outline: 3px solid var(--string); outline-offset: 2px; }
   .wanted { font: 400 1.1rem Rubik, sans-serif; opacity: .55; padding: 0 .2em; }
   #every { position: absolute; inset: 0 0 3rem; overflow-y: auto; padding: 1rem 1.2rem; display: none; flex-wrap: wrap;
-           align-content: flex-start; align-items: center; gap: .5rem; }
+           align-content: flex-start; align-items: center; gap: .5rem;
+           scrollbar-width: thin; scrollbar-color: #1b1b1b66 transparent; }
   .everyone #every { display: flex; }
   .everyone .word, .everyone #strings { display: none; }
   #strings { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 0; fill: none; }
@@ -647,7 +688,7 @@ function hash(word) {
 }
 function scrap(key, text) {
   const s = document.createElement("span"), h = hash(key);
-  s.className = "scrap s" + h % 6;
+  s.className = `scrap c${h % 18} f${Math.floor(h / 18) % 17}`;
   s.style.rotate = (h >>> 4) % 7 - 3 + "deg";
   s.textContent = text;
   return s;
@@ -706,10 +747,13 @@ function drawBoard(said = []) {
     p.y = by ? by.y + ((h >>> 9) % 70) - 35 : H * (.1 + .8 * ((h >>> 10) % 991) / 991);
   }
   const all = [...pinned.values(), ...ghosts];
-  for (const p of all) { p.w = p.el.offsetWidth + 12; p.h = p.el.offsetHeight + 11; }
+  for (const p of all) {                                    // room for the gap, the tilt and the outline
+    const w = p.el.offsetWidth, h = p.el.offsetHeight, line = used.has(p.key) ? 8 : 0;
+    p.w = w + 12 + h * .05 + line; p.h = h + 10 + w * .05 + line;
+  }
   settle(all, W, H - (small ? 24 : 40));
   for (const p of fresh) { p.el.style.transition = "none"; }
-  for (const p of all) p.el.style.translate = `${p.x - p.w / 2 + 6}px ${p.y - p.h / 2 + 5}px`;
+  for (const p of all) p.el.style.translate = `${p.x - p.el.offsetWidth / 2}px ${p.y - p.el.offsetHeight / 2}px`;
   void $("map").offsetWidth;
   for (const p of fresh) p.el.style.transition = "";
 }
@@ -792,7 +836,7 @@ function follow(ms = 0) {                                   // keep the lines at
 }
 $("map").addEventListener("transitionend", () => follow());
 new ResizeObserver(() => { drawBoard(latest); follow(800); }).observe($("map"));
-document.fonts.ready.then(() => { drawBoard(latest); follow(800); });
+Promise.allSettled([...document.fonts].map(f => f.load())).then(() => { drawBoard(latest); follow(800); });
 
 // ---- talking
 let latest = [];
@@ -825,7 +869,7 @@ function begin(it, said) {                                  // make this the big
     m.classList.remove("latest");
   }
   it.classList.add("latest");
-  it.style.setProperty("--size", said.length <= 6 ? "clamp(2rem, 3.4vw, 3.2rem)" : said.length <= 14 ? "clamp(1.6rem, 2.2vw, 2.1rem)" : "1.5rem");
+  it.style.setProperty("--size", said.length <= 6 ? "clamp(1.5rem, 2.1vw, 2rem)" : said.length <= 14 ? "clamp(1.3rem, 1.7vw, 1.6rem)" : "1.25rem");
 }
 function addWord(it, [form, gap, key]) {
   const s = scrap(key, form + gap.trimEnd());
