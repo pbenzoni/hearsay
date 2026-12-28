@@ -554,7 +554,6 @@ PAGE = r"""<!doctype html>
   @keyframes breathe { from { opacity: .35; } }
   .thought { display: none; margin-top: .6rem; font-size: 1.05rem; line-height: 1.35; }
   .meant .thought { display: block; }
-  .thought::before { content: "what it meant: "; }
 
   .scrap { display: inline-block; line-height: 1.15; padding: .08em .24em; position: relative; white-space: nowrap;
            max-width: 100%; overflow-wrap: anywhere; }
@@ -564,23 +563,21 @@ PAGE = r"""<!doctype html>
   .s3 { background: #1b1b1b; color: #f5c518; font-family: Bowlby, "Arial Black", sans-serif; }
   .s4 { background: #f7b6c8; color: #1b1b1b; font-family: Elite, "Courier New", monospace; }
   .s5 { background: #1e7a4c; color: #fff; font-family: Rubik, sans-serif; font-weight: 700; }
-  .pin::before { content: ""; position: absolute; left: 50%; top: 0; width: 13px; height: 13px; margin: -7px 0 0 -7px;
-                 border-radius: 50%; background: var(--string); border: 2px solid var(--paper); z-index: 1; }
 
   #map { grid-area: map; position: relative; overflow: hidden; }
   #lexicon { position: absolute; left: 1.2rem; bottom: 1rem; font-size: 1.1rem; font-weight: 700; z-index: 2; }
   .word { position: absolute; left: 0; top: 0; font-size: var(--f, 1.05rem); white-space: nowrap;
           transition: translate .7s cubic-bezier(.3, .9, .3, 1), opacity .7s; }
-  .word.gone { background: var(--board); color: var(--ink); font: 400 1.05rem Rubik, sans-serif; outline: 2px dashed var(--ink); }
+  .word.used { outline: 3px solid var(--string); outline-offset: 2px; }
   .wanted { font: 400 1rem Rubik, sans-serif; background: #dcdcdc; color: #5c5c5c; padding: .1em .35em;
             text-decoration: line-through; }
   #every { position: absolute; inset: 0 0 3rem; overflow-y: auto; padding: 1rem 1.2rem; display: none; flex-wrap: wrap;
            align-content: flex-start; align-items: center; gap: .5rem; }
   .everyone #every { display: flex; }
   .everyone .word, .everyone #strings { display: none; }
-  #strings { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; fill: none; }
-  .string { stroke: var(--string); stroke-width: 2; }
-  .slip { stroke: var(--ink); stroke-width: 2; stroke-dasharray: 3 5; }
+  #strings { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 0; fill: none; }
+  .string { stroke: var(--string); stroke-width: 2; opacity: .3; }
+  .slip { stroke: var(--string); stroke-width: 2.5; }
 
   form { grid-area: form; padding: 0 1.6rem 1.4rem; display: flex; gap: .6rem; position: relative; z-index: 2; }
   input { flex: 1; min-width: 0; height: 3.2rem; padding: 0 .9rem; font: inherit; font-size: 1.2rem; color: var(--ink);
@@ -659,7 +656,7 @@ function scrap(key, text) {
 
 // ---- the board. Words settle near the words the model thinks are closest to them.
 const pinned = new Map();       // key -> {el, x, y, w, h, near}
-let ghosts = [], links = [];    // what the latest reply wanted to say, and the string for it
+let ghosts = [];                // what the latest reply wanted to say but couldn't
 
 function drawBoard(said = []) {
   const box = $("map").getBoundingClientRect(), W = box.width, H = box.height;
@@ -690,8 +687,8 @@ function drawBoard(said = []) {
     p.fade = used.has(key) ? 0 : Math.max(0, (i + 1 - soft) / (most - soft));
     p.el.style.opacity = 1 - .75 * p.fade;
     p.key = key;
-    p.el.classList.toggle("gone", used.has(key));
-    p.el.style.fontSize = used.has(key) ? "" : `calc(var(--f, 1.05rem) * ${Math.min(1.5, 1 + Math.log2(n) * .12) * (1 - .45 * p.fade)})`;
+    p.el.classList.toggle("used", used.has(key));
+    p.el.style.fontSize = `calc(var(--f, 1.05rem) * ${Math.min(1.5, 1 + Math.log2(n) * .12) * (1 - .45 * p.fade)})`;
   }
   const seen = new Set();
   for (const [, , key, wanted] of said) {
@@ -769,32 +766,30 @@ function settle(all, W, H) {
   }
 }
 
-// ---- string, from the word it wanted, to the word it had, to where that word was said
+// ---- lines behind the words: faint ones follow the reply from word to word,
+// stronger ones run from each word it wanted to the word it had to use
 function drawStrings() {
-  const view = $("chat").getBoundingClientRect(), mid = e => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2, r]; };
+  const mid = e => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+  const spots = latest.map(w => pinned.get(w[2])).filter(Boolean).map(p => mid(p.el));
   let d = "";
+  for (let i = 1; i < spots.length; i++) {
+    const [x, y] = spots[i - 1], [u, v] = spots[i];
+    d += `<path class="string" d="M${x} ${y}Q${(x + u) / 2 + (v - y) * .12} ${(y + v) / 2 - (u - x) * .12} ${u} ${v}"/>`;
+  }
   for (const g of ghosts) {
     const [x, y] = mid(g.el), [u, v] = mid(g.to.el);
     d += `<path class="slip" d="M${x} ${y}L${u} ${v}"/>`;
   }
-  for (const [el, key] of links) {
-    const from = pinned.get(key);
-    if (!from) continue;
-    const [x, y] = mid(from.el), [u, , r] = mid(el);
-    if (r.top < view.top - 4 || r.top > view.bottom) continue;
-    d += `<path class="string" d="M${x} ${y}Q${(x + u) / 2} ${Math.max(y, r.top) + 30} ${u} ${r.top}"/>`;
-  }
   $("strings").innerHTML = d;
 }
 let until = 0;
-function follow(ms = 0) {                                   // keep the string attached while things move
+function follow(ms = 0) {                                   // keep the lines attached while things move
   const running = performance.now() < until;
   until = Math.max(until, performance.now() + ms);
   if (running) return;
   const tick = () => { drawStrings(); if (performance.now() < until) requestAnimationFrame(tick); };
   tick();
 }
-$("chat").addEventListener("scroll", () => follow());
 $("map").addEventListener("transitionend", () => follow());
 new ResizeObserver(() => { drawBoard(latest); follow(800); }).observe($("map"));
 document.fonts.ready.then(() => { drawBoard(latest); follow(800); });
@@ -828,19 +823,14 @@ function message(who, text) {
 function begin(it, said) {                                  // make this the big, pinned-up reply
   for (const m of document.querySelectorAll(".latest")) {
     m.classList.remove("latest");
-    for (const s of m.querySelectorAll(".pin")) s.classList.remove("pin");
   }
   it.classList.add("latest");
   it.style.setProperty("--size", said.length <= 6 ? "clamp(2rem, 3.4vw, 3.2rem)" : said.length <= 14 ? "clamp(1.6rem, 2.2vw, 2.1rem)" : "1.5rem");
-  links = [];
 }
 function addWord(it, [form, gap, key]) {
   const s = scrap(key, form + gap.trimEnd());
-  s.classList.add("pin");
   it.firstChild.append(s, " ");
-  links.push([s, key]);
   toEnd();
-  follow();
 }
 
 async function speak(it, said) {
@@ -942,7 +932,6 @@ async function answer(text, yours) {
     const r = await post("/say", {text});
     if (r.error) throw Error(r.error);
     it.className = "it";
-    links = [];
     draw(r, r.said);
     await speak(it, r.said);
     it.append(part("thought", r.thought));
@@ -977,7 +966,6 @@ $("reset").addEventListener("click", async () => {
   if (busy || !confirm("Forget every word from this session?")) return;
   busy = true;
   $("log").replaceChildren();
-  links = [];
   draw({words: [], ever: now.ever, board: []}, []);
   $("count").textContent = "Forgetting.";
   try {
