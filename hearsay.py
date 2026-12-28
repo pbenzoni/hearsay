@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.9"
-# dependencies = ["numpy", "gguf"]
+# dependencies = ["numpy", "gguf", "nltk"]
 # ///
 """
 Hearsay: a local LLM that can only speak in words it has already heard.
@@ -17,11 +17,14 @@ Each reply happens in two steps:
 It learns the words of a message before it replies, so it can answer you in the
 words you have just given it.
 
-It wakes to two messages from a first visitor (OPENING), which say what it is and
-give it something to speak with. --silence skips them.
+It wakes to two messages from a first visitor (OPENING), which give it something to
+speak with. --silence skips them.
 
 Heard words also drift: each one moves a little towards the words it is heard
 beside, so its sense of the language bends to whoever has been talking to it.
+
+Given two words about as close, it prefers the one used as the same part of speech:
+a noun for a noun, a verb for a verb. That needs nltk, and is skipped without it.
 
 Needs Python 3.9+, numpy, gguf, and llama.cpp (`llama-server` on your PATH).
 
@@ -29,6 +32,7 @@ Needs Python 3.9+, numpy, gguf, and llama.cpp (`llama-server` on your PATH).
   python3 hearsay.py --terminal       talk to it in the terminal
   python3 hearsay.py --forget 20      lose any word not heard in the last 20 messages
   python3 hearsay.py --drift 0        keep every word where the model first had it
+  python3 hearsay.py --grammar 0      ignore parts of speech
   python3 hearsay.py --silence        start with no words at all
   python3 hearsay.py --model X        any Hugging Face GGUF repo, or a path to a .gguf file
 
@@ -47,7 +51,7 @@ try:
     from gguf import GGUFReader
     from gguf.quants import dequantize
 except ImportError:
-    sys.exit("Missing Python packages. Run: pip install numpy gguf")
+    sys.exit("Missing Python packages. Run: pip install numpy gguf nltk")
 
 MODEL = "ggml-org/gemma-3-4b-it-GGUF:Q4_K_M"
 
@@ -58,19 +62,16 @@ THOUGHT_PROMPT = (
 )
 # The first two things it ever hears.
 OPENING = [
-    "Hello there! Is it true that you're an art project? I heard you start out knowing no words at all, "
-    "and you can only use the ones people say to you. I think the idea is to show that when a computer "
-    "writes something good, it learned how from lots of people talking about their work, family, food, "
-    "love and bad days.",
-    "Here is how I think it works. When I say something, you come up with a normal answer but keep it to "
-    "yourself. Then you swap each word for the closest one you have heard. So if you want to say ocean "
-    "and you only know sea, you say sea. The more we talk, the more you can say. What should we talk "
-    "about first?",
+    "Hey, you there? Weird day. My phone died so I walked home in the rain, and some old guy on the "
+    "corner was singing to his dog. No idea why, but it made me so happy.",
+    "Anyway, I made too much soup and nobody's here to eat it. What about you, did anything good happen?",
 ]
 MAX_THOUGHT_WORDS = 28   # longest thought, in words
-HISTORY = 6              # past exchanges the model remembers when thinking
+HISTORY = 12             # most past exchanges the model remembers when thinking...
+HISTORY_CHARS = 4000     # ...and most characters of them
 WINDOW = 4               # words within this distance count as "heard beside"
 DRIFT = 0.3              # furthest a word can move towards its company (0 to 1)
+GRAMMAR = 0.1            # how much closer a word counts as being for the same part of speech
 HUBNESS = 0.5            # how much to hold a word's popularity against it. At 0 "the" wins
                          # everything; at 1 loners like "hello" and "Sundays" do instead.
 
@@ -146,6 +147,39 @@ def ends_sentence(p):
     return p[0] in ".!?"
 
 
+PEOPLE = set("i you he she we they me him her us them my your his our their".split())
+tagger = None
+
+
+def start_tagger():
+    """Load the part-of-speech tagger. The first run downloads it (1.5 MB)."""
+    global tagger
+    try:
+        import nltk
+        from nltk.tag.perceptron import PerceptronTagger
+        try: tagger = PerceptronTagger()
+        except LookupError:
+            nltk.download("averaged_perceptron_tagger_eng", quiet=True)
+            tagger = PerceptronTagger()
+    except (ImportError, LookupError, OSError):
+        print("Ignoring parts of speech. To use them: pip install nltk", file=sys.stderr)
+
+
+def kinds(pairs):
+    """The part of speech of each word in a split() text, or "" if there is no tagger."""
+    if not tagger: return [""] * len(pairs)
+    tokens, places = [], []
+    for word, gap in pairs:
+        places.append(len(tokens))
+        tokens.append(word)
+        p = pause(gap).strip()
+        if p: tokens.append(p[0] if p[0] in ",.?!" else ",")     # the tagger reads the pauses too
+    tags = tagger.tag(tokens)
+    return ["person" if w.lower().split("'")[0] in PEOPLE else
+            {"NN": "noun", "VB": "verb", "JJ": "adjective", "RB": "adverb"}.get(tags[i][1][:2], "other")
+            for (w, _), i in zip(pairs, places)]
+
+
 def surface(word, start):
     """How a word is written on its own: lower case unless it is a name or "I"."""
     low = word.lower()
@@ -185,13 +219,14 @@ class Memory:
     def hear(self, text):
         """Learn the words of a message. Returns the keys that were heard, lost or bereaved."""
         self.turn += 1
-        start, keys = True, []
-        for word, gap in split(text):
+        start, keys, pairs = True, [], split(text)
+        for (word, gap), kind in zip(pairs, kinds(pairs)):
             key, form = word.lower(), surface(word, start)
             old = self.words.get(key)
             if old and (start or old["form"] == key): form = old["form"]
             self.words[key] = {"form": form, "n": (old["n"] if old else 0) + 1, "last": self.turn,
-                               "beside": old["beside"] if old else {}}
+                               "beside": old["beside"] if old else {}, "kinds": old.get("kinds", {}) if old else {}}
+            if kind: self.words[key]["kinds"][kind] = self.words[key]["kinds"].get(kind, 0) + 1
             keys.append(key)
             start = ends_sentence(pause(gap))
         for i, key in enumerate(keys):
@@ -270,8 +305,8 @@ def unit(v):
 class Space:
     """The model's own embedding table, and where each heard word currently sits in it."""
 
-    def __init__(self, model, memory, drift):
-        self.model, self.memory, self.drift = model, memory, drift
+    def __init__(self, model, memory, drift, grammar=GRAMMAR):
+        self.model, self.memory, self.drift, self.grammar = model, memory, drift, grammar
         reader = GGUFReader(model.path())
         self.table = next(t for t in reader.tensors if t.name == "token_embd.weight")
         self.cache = {}
@@ -329,9 +364,12 @@ class Space:
         self.at = np.stack([places[k][0] for k in self.keys])
         self.hub = np.array([places[k][1] for k in self.keys])
 
-    def nearest(self, form, among=None):
+    def nearest(self, form, among=None, kind=""):
         """The closest heard word, or the closest of `among`."""
         score = self.at @ self.original(form) - HUBNESS * self.hub
+        if kind and self.grammar:
+            words = self.memory.words
+            score = score + self.grammar * np.array([kind in words[k].get("kinds", ()) for k in self.keys])
         if among: score = np.where([k in among for k in self.keys], score, -np.inf)
         return self.keys[int(np.argmax(score))]
 
@@ -339,9 +377,9 @@ class Space:
 # ---------------------------------------------------------------- the piece
 
 class Hearsay:
-    def __init__(self, model, memory, drift=DRIFT, opening=(), tally=None):
+    def __init__(self, model, memory, drift=DRIFT, opening=(), tally=None, grammar=GRAMMAR):
         self.model, self.memory, self.lock = model, memory, threading.Lock()
-        self.space = Space(model, memory, drift)
+        self.space = Space(model, memory, drift, grammar)
         self.lines, self.tally, self.ever = opening, tally, {}
         if tally and os.path.exists(tally):
             with open(tally, encoding="utf-8") as f: self.ever = {w: n for w, n in json.load(f).items() if not blocked(w)}
@@ -359,7 +397,7 @@ class Hearsay:
 
     def think(self, text):
         messages = [{"role": "system", "content": THOUGHT_PROMPT}]
-        for said, thought in self.memory.talk[-HISTORY:]:
+        for said, thought in self.memory.talk:
             messages += [{"role": "user", "content": said}, {"role": "assistant", "content": thought}]
         messages.append({"role": "user", "content": text})
         thought = self.model.generate(messages, n_predict=80, temperature=0.8, top_p=0.95)
@@ -372,25 +410,35 @@ class Hearsay:
 
     def speak(self, thought):
         """Say the thought using only heard words."""
-        heard = self.memory.words
+        heard, pairs = self.memory.words, split(thought)
+        parts = kinds(pairs)
         denials = {k for k in heard if negative(k)}
 
         def say(leave_out):
             out, start = [], True
-            for word, gap in split(thought):
+            for (word, gap), kind in zip(pairs, parts):
                 key, p = word.lower(), pause(gap)
                 if key in heard:
                     out.append([heard[key]["form"], p])
                 elif denials and key in STOP and negative(key):     # "not", "don't": any way it knows to say no
                     out.append([heard[self.space.nearest("not", denials)]["form"], p])
                 elif key not in leave_out:
-                    out.append([heard[self.space.nearest(surface(word, start))]["form"], p])
+                    out.append([heard[self.space.nearest(surface(word, start), kind=kind)]["form"], p])
                 elif out and p != " " and not ends_sentence(out[-1][1]):
                     out[-1][1] = p          # hand the pause to the word before, unless it already ends a sentence
                 start = ends_sentence(p)
             return "".join(w + p for w, p in out).strip()
 
         return say(STOP) or say(set()) or "..."
+
+    def remember(self, text, thought):
+        """Add to what the model can look back on. When that is full, forget most of it at once:
+        dropping one exchange each time would make the model reread everything for every reply."""
+        talk = self.memory.talk
+        talk.append([text, thought])
+        size = lambda: sum(len(a) + len(b) for a, b in talk)
+        if len(talk) > HISTORY or size() > HISTORY_CHARS:
+            while len(talk) > 1 and (len(talk) > HISTORY // 4 or size() > HISTORY_CHARS // 4): del talk[0]
 
     def learn(self, text):
         self.space.settle(self.memory.hear(text))
@@ -409,7 +457,7 @@ class Hearsay:
             if self.memory.words:
                 thought = self.think(text)
                 spoken = self.speak(thought)
-                self.memory.talk = (self.memory.talk + [[text, thought]])[-HISTORY:]
+                self.remember(text, thought)
             else:
                 thought, spoken = "", "..."     # it has never been given a word
             self.memory.save()
@@ -467,8 +515,9 @@ PAGE = r"""<!doctype html>
           background: var(--deep); border: 2px solid var(--lip); border-radius: 1.1em; }
   input::placeholder { color: var(--lip); opacity: .8; }
   input:focus { outline: none; border-color: var(--tooth); }
-  #words { grid-area: words; background: var(--deep); border-left: 1px solid var(--mouth); overflow-y: auto;
+  #lexicon { grid-area: words; background: var(--deep); border-left: 1px solid var(--mouth); overflow-y: auto;
            padding: 1.2rem 1.3rem; line-height: 1.35; font-size: 1.05rem; overflow-wrap: anywhere; }
+  h2 { font-size: 1.1rem; font-weight: 600; color: var(--tooth); margin-bottom: .5rem; }
   #words span { margin-right: .55em; display: inline-block; max-width: 100%; }
   #words .new { color: var(--tooth); text-decoration: underline; text-underline-offset: .2em; }
   button { font: inherit; color: var(--lip); background: none; border: 0; padding: .3em 0;
@@ -481,8 +530,7 @@ PAGE = r"""<!doctype html>
   @media (max-width: 760px) {
     body { grid-template: "nav" auto "words" auto "chat" minmax(0, 1fr) "form" auto / minmax(0, 1fr); }
     nav { padding: .7rem 1rem; }
-    #words { max-height: 15vh; padding: .2rem 1rem .7rem; border: 0; }
-    #words:empty { display: none; }
+    #lexicon { max-height: 18vh; padding: .2rem 1rem .7rem; border: 0; }
     #chat { padding: 1rem; }
     form { padding: 0 1rem 1rem; }
     .you, .it { max-width: 90%; }
@@ -495,23 +543,31 @@ PAGE = r"""<!doctype html>
   <h1>Hearsay</h1>
   <p id="count"></p>
   <button id="meant" type="button" aria-pressed="false">Show what it meant</button>
+  <button id="aloud" type="button" aria-pressed="false" hidden>Speak aloud</button>
   <button id="all" type="button" aria-pressed="false">Show every session</button>
   <button id="reset" type="button">Forget this session</button>
 </nav>
 <main id="chat"><div id="log" role="log"></div></main>
 <form><div class="row">
   <input id="say" aria-label="Say something" placeholder="Say something" autocomplete="off" autofocus>
+  <button id="mic" type="button" hidden>Talk</button>
   <button>Say</button>
 </div></form>
-<aside id="words" aria-label="Words it has heard"></aside>
+<aside id="lexicon"><h2>Lexicon</h2><div id="words"></div></aside>
 <script>
 const $ = id => document.getElementById(id);
 const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
 let known = new Set(), busy = false, now = {words: [], ever: []}, everyone = false;
 
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const post = (path, body) => fetch(path, {method: "POST", headers: {"Content-Type": "application/json"},
-                                          body: JSON.stringify(body)}).then(r => r.json());
+async function post(path, body) {
+  for (let tries = 0; ; tries++) {
+    const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json"},
+                                 body: JSON.stringify(body)});
+    if ((r.status === 429 || r.status === 503) && tries < 5) { await wait(2500); continue; }   // sent too fast
+    return r.json();
+  }
+}
 const toEnd = () => { $("chat").scrollTop = $("chat").scrollHeight; };
 
 function drawWords(state, mark) {
@@ -555,23 +611,91 @@ function drawOpening(lines) {
 }
 
 async function speak(box, text) {
-  if (still) { box.textContent = text; return toEnd(); }
+  if (still && !aloud) { box.textContent = text; return toEnd(); }
   for (const word of text.match(/\S+\s*/g) || []) {
     box.textContent += word;
     toEnd();
+    if (waiting.length) continue;       // someone is already saying something else: hurry up
+    if (aloud) await say(word);
     const end = word.trim().slice(-1);
+    if (aloud) { await wait(".?!".includes(end) ? 350 : ",;:\u2014".includes(end) ? 180 : 0); continue; }
     await wait(".?!".includes(end) ? 750 : ",;:\u2014".includes(end) ? 430 : 170);
   }
 }
 
+// ---- voice. Each word always comes out in the same voice, but different words get different
+// voices, because different people gave them.
+const synth = window.speechSynthesis, Listener = window.SpeechRecognition || window.webkitSpeechRecognition;
+let aloud = false, ear = null;
+
+function say(word) {
+  return new Promise(done => {
+    const text = word.replace(/[^\p{L}\p{M}\p{N}'-]/gu, "");
+    if (!text) return done();
+    let h = 7;
+    for (const c of text.toLowerCase()) h = (h * 31 + c.codePointAt(0)) >>> 0;
+    const all = synth.getVoices(), mine = all.filter(v => v.lang.slice(0, 2) === "en");
+    const voices = mine.length ? mine : all;
+    const u = new SpeechSynthesisUtterance(text);
+    if (voices.length) u.voice = voices[h % voices.length];
+    u.rate = 1.25;
+    u.pitch = 0.7 + (h >>> 8) % 7 / 10;
+    const limit = setTimeout(done, 2500);         // some browsers never say they have finished
+    u.onend = u.onerror = () => { clearTimeout(limit); done(); };
+    synth.speak(u);
+  });
+}
+
+if (synth) $("aloud").hidden = false;
+$("aloud").addEventListener("click", () => {
+  aloud = !aloud;
+  $("aloud").setAttribute("aria-pressed", aloud);
+  $("aloud").textContent = aloud ? "Stop speaking aloud" : "Speak aloud";
+  if (!aloud) synth.cancel();
+  $("say").focus();
+});
+
+if (Listener) $("mic").hidden = false;
+$("mic").addEventListener("click", () => {
+  if (ear) return ear.stop();
+  synth?.cancel();
+  ear = new Listener();
+  ear.lang = navigator.language;
+  ear.interimResults = true;
+  let heard = "";
+  ear.onresult = e => {
+    heard = [...e.results].map(r => r[0].transcript).join("");
+    $("say").value = heard;
+  };
+  ear.onerror = e => {
+    if (e.error === "not-allowed") $("say").placeholder = "Allow the microphone to talk to it";
+    else if (e.error === "no-speech") $("say").placeholder = "It didn't hear anything";
+  };
+  ear.onend = () => {
+    ear = null;
+    $("mic").textContent = "Talk";
+    if (heard.trim()) document.querySelector("form").requestSubmit();
+  };
+  $("mic").textContent = "Listening";
+  ear.start();
+});
+
+const waiting = [];
 document.querySelector("form").addEventListener("submit", async e => {
   e.preventDefault();
   const text = $("say").value.trim();
-  if (!text || busy) return;
-  busy = true;
+  if (!text) return;
   $("say").value = "";
-  message("you", text);
+  waiting.push([text, message("you", text)]);
+  if (busy) return;
+  busy = true;
+  while (waiting.length) await answer(...waiting.shift());
+  busy = false;
+});
+
+async function answer(text, yours) {
   const it = message("it waiting", "");
+  yours.after(it);
   try {
     const r = await post("/say", {text});
     if (r.error) throw Error(r.error);
@@ -583,10 +707,10 @@ document.querySelector("form").addEventListener("submit", async e => {
   } catch (err) {
     it.className = "it";
     it.firstChild.textContent = "The model stopped answering. Restart hearsay.py, then say it again.";
+    waiting.length = 0;
     $("say").value = text;
   }
-  busy = false;
-});
+}
 
 $("meant").addEventListener("click", () => {
   const show = document.body.classList.toggle("meant");
@@ -685,6 +809,8 @@ def main():
                    help="lose a word once it hasn't been heard for N messages (default: never)")
     p.add_argument("--drift", type=float, default=DRIFT, metavar="0-1",
                    help=f"how far words move towards the words they're heard beside (default: {DRIFT})")
+    p.add_argument("--grammar", type=float, default=GRAMMAR, metavar="0-1",
+                   help=f"how much to prefer words of the same part of speech (default: {GRAMMAR})")
     p.add_argument("--memory", metavar="FILE",
                    help="carry on from this session file (default: a new one in heard/ each time)")
     p.add_argument("--silence", action="store_true", help="skip the two opening messages and start with no words")
@@ -693,8 +819,9 @@ def main():
     p.add_argument("--llama-port", type=int, default=8081)
     a = p.parse_args()
     memory = a.memory or os.path.join("heard", time.strftime("%Y-%m-%d_%H-%M-%S") + ".json")
+    if a.grammar: start_tagger()
     piece = Hearsay(start_model(a.model, a.llama_port), Memory(memory, a.forget), a.drift,
-                    () if a.silence else OPENING, "heard.json")
+                    () if a.silence else OPENING, "heard.json", a.grammar)
     print(f"This session is kept in {memory}", flush=True)
     try:
         terminal(piece) if a.terminal else serve(piece, a.port)

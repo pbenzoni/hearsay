@@ -9,7 +9,7 @@ It thinks a normal reply in private. Then each word of that reply is swapped for
 You need Python 3.9 or later and [llama.cpp](https://github.com/ggml-org/llama.cpp), with `llama-server` on your PATH.
 
 ```
-pip install numpy gguf
+pip install numpy gguf nltk
 python hearsay.py
 ```
 
@@ -26,7 +26,12 @@ To install llama.cpp: `winget install ggml.llamacpp` on Windows, `brew install l
 | `--forget N` | Lose any word not heard in the last N messages (off by default) |
 | `--memory FILE` | Carry on from an earlier session's file |
 | `--drift 0-1` | How far words move towards the words they're heard beside (default 0.3, 0 turns it off) |
+| `--grammar 0-1` | How much to prefer a noun for a noun, a verb for a verb (default 0.1, 0 turns it off) |
 | `--model X` | Use another Hugging Face GGUF repo, or a path to a `.gguf` file |
+
+## Voice
+
+Press **Talk** to speak to it and **Speak aloud** to hear it. Every word has its own voice, because different people gave it those words. Talking needs Chrome, Edge or Safari, and a page on https or localhost. Browsers may send what you say to their maker's servers to turn it into text.
 
 ## What it remembers
 
